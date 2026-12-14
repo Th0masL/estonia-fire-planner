@@ -9,7 +9,8 @@
 // assumes numbers are numbers, and a share link is just a string someone can
 // edit.
 
-import { RATES, DEFAULTS } from './rates.js';
+import { MAX_AMOUNT } from './format.js';
+import { RATES, DEFAULTS, FUND_YEAR_RANGE, validFundYears } from './rates.js';
 
 export const MAX_PERSONS = 2;
 export const STORAGE_KEY = 'estonian-fire-simulator/v1';
@@ -52,7 +53,7 @@ export const BOUNDS = {
   pillar1Units: [0, 200],
   serviceYears: [0, 80],
   pillar3FirstContributionYear: [1998, RATES.year],
-  fundPensionYears: [1, 60],
+  fundPensionYears: FUND_YEAR_RANGE,
   healthCoverageFromYear: [1900, 2200],
 };
 
@@ -70,7 +71,7 @@ export const blankPerson = (name) => ({
   yearsWorkedEuEea: 0,
   nationalPensionEligible: false,
   pillar3FirstContributionYear: null,
-  fundPensionYears: null,
+  fundPensionYears: null, pillar3PayoutYears: null,
   lifeInsurance: false, lifeInsuranceMonthly: 0,
   healthInsurance: false, healthInsuranceMonthly: RATES.healthInsurance.voluntaryMonthly,
   healthCoveredAfterFi: false,
@@ -151,10 +152,11 @@ export function encodeState(s) {
 }
 
 export function decodeState(str) {
+  if (str.length > Math.ceil(MAX_IMPORT_BYTES * 4 / 3)) throw new Error('Shared plan is too large');
   const b64 = str.replace(/-/g, '+').replace(/_/g, '/');
   const bin = atob(b64 + '='.repeat((4 - (b64.length % 4)) % 4));
   const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
-  return JSON.parse(new TextDecoder().decode(bytes));
+  return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
 }
 
 // ---------------------------------------------------------------- sanitise
@@ -205,13 +207,68 @@ const DRAW_AGES = ['unlock', 'statePension'];
 const INCOME_KEYS = ['grossMonthly', 'netMonthly', 'otherNetMonthly'];
 const PURCHASE_KEYS = [
   'price', 'deposit', 'termYears', 'rate', 'runningCostsMonthly', 'movingCosts',
-  'monthsAway', 'otherDebtMonthly', 'collateralValue', 'paidBy',
+  'equityShare', 'resetMonths', 'resetRate', 'monthsAway', 'otherDebtMonthly', 'otherDebtMonths', 'collateralValue', 'paidBy',
 ];
-const PERSON_KEYS = [...Object.keys(blankPerson('')), 'pillar2Rate'];
+const PERSON_KEYS = [...Object.keys(blankPerson('')), 'pillar2Rate',
+  'pauseAfterMonths', 'pauseMonths', 'accountReturn', 'brokerageReturn', 'managementFee', 'monthlyFee'];
 const ASSUMPTION_KEYS = [
   ...Object.keys(baseState().assumptions), 'emergencyFundMonths', 'transactionCostRate',
 ];
 const isRecord = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
+
+export function invalidDuration(s) {
+  return s.persons.some(p => ['fundPensionYears', 'pillar3PayoutYears'].some(key =>
+    p[key] != null && !validFundYears(num(p[key], NaN))));
+}
+
+// A missing record is allowed. A fabricated zero or date can unlock income.
+export function invalidPensionRecord(s) {
+  const outside = (value, key) => {
+    if (value == null) return false;
+    const n = num(value, NaN);
+    const [min, max] = BOUNDS[key];
+    return !(n >= min && n <= max) ||
+      (key === 'pillar3FirstContributionYear' && !Number.isInteger(n));
+  };
+  return s.persons.some(p => outside(p.pillar1Units, 'pillar1Units') ||
+    outside(p.yearsWorkedEstonia, 'serviceYears') || outside(p.yearsWorkedEuEea, 'serviceYears') ||
+    outside(p.pillar3FirstContributionYear, 'pillar3FirstContributionYear'));
+}
+
+// Only inspect known numeric fields. Names and ignored metadata may be numeric strings.
+export function amountsInRange(s) {
+  const valid = (obj, keys) => keys.every(k => obj?.[k] == null ||
+    Math.abs(num(obj[k], NaN)) <= MAX_AMOUNT);
+  const h = s.household;
+  return valid(h, ['fixedSavingMonthly', 'rentalIncomeNetMonthly']) &&
+    valid(h.spending, SPEND_KEYS) &&
+    valid(h.property?.purchase, ['price', 'deposit', 'runningCostsMonthly', 'movingCosts',
+      'otherDebtMonthly', 'collateralValue']) &&
+    s.persons.every(p => valid(p, ['monthlyFee', 'pillar3Annual', 'lifeInsuranceMonthly', 'healthInsuranceMonthly']) &&
+      valid(p.income, INCOME_KEYS) && valid(p.assets, NUMERIC_ASSETS));
+}
+
+// Validate replacement plans before applying defaults. The live form can
+// contain temporarily empty fields. A file with missing sections cannot.
+export function readPlan(s) {
+  const numeric = v => Number.isFinite(num(v, NaN));
+  const section = (obj, keys) => isRecord(obj) &&
+    keys.some(k => numeric(obj[k])) &&
+    keys.every(k => obj[k] == null || numeric(obj[k]));
+  if (!isRecord(s) || !Array.isArray(s.persons) || !s.persons.length ||
+      s.persons.length > MAX_PERSONS || !section(s.household?.spending, SPEND_KEYS) ||
+      !isRecord(s.assumptions) || !['realReturn', 'swr', 'planToAge'].every(k => numeric(s.assumptions[k])) ||
+      (s.version != null && !Number.isInteger(num(s.version, NaN)))) return null;
+  for (const p of s.persons) {
+    if (!isRecord(p) || !numeric(p.birthYear) || !section(p.income, INCOME_KEYS) ||
+        !section(p.assets, NUMERIC_ASSETS)) return null;
+  }
+  const property = s.household.property;
+  if (property != null && !isRecord(property)) return null;
+  if (property?.purchase != null && (!isRecord(property.purchase) ||
+      !['price', 'deposit', 'monthsAway', 'rate', 'termYears'].every(k => numeric(property.purchase[k])))) return null;
+  return amountsInRange(s) ? sanitise(s) : null;
+}
 
 /**
  * Accept only a shape the engine can actually handle.
@@ -224,16 +281,22 @@ const isRecord = (value) => value !== null && typeof value === 'object' && !Arra
 export function sanitise(s) {
   if (!isRecord(s)) return null;
   if (!Array.isArray(s.persons) || !s.persons.length) return null;
-  if (!s.persons.every(isRecord) || !isRecord(s.household)) return null;
+  if (!s.persons.every(isRecord) || !isRecord(s.household) || invalidDuration(s) || invalidPensionRecord(s)) return null;
 
   if (s.persons.length > MAX_PERSONS) s.persons = s.persons.slice(0, MAX_PERSONS);
   const incomingVersion = num(s.version, 1);
   if (incomingVersion > VERSION) return null;
   s.version = VERSION;
   s.excludeCrypto = s.excludeCrypto === undefined ? true : bool(s.excludeCrypto);
-  if (s.currentYear !== undefined) s.currentYear = bounded(s.currentYear, 1900, 2200, RATES.year);
+  if (s.currentYear !== undefined) s.currentYear = Math.round(bounded(s.currentYear, 1900, 2200, RATES.year));
 
   const h = s.household;
+  if (s.persons.length === 2 && [0, 1].includes(h.fixedSavingFor)) {
+    h.fixedSavingMonthly = Math.max(0, num(h.fixedSavingMonthly));
+  } else {
+    delete h.fixedSavingFor;
+    delete h.fixedSavingMonthly;
+  }
   h.hasDependents = bool(h.hasDependents);
   h.lifeInsurance = bool(h.lifeInsurance);
   h.spending = isRecord(h.spending) ? h.spending : {};
@@ -249,12 +312,19 @@ export function sanitise(s) {
     buy.deposit = Math.max(0, num(buy.deposit));
     buy.deposit = Math.min(buy.deposit, buy.price);
     buy.termYears = inBounds(buy.termYears, 'termYears', RATES.mortgage.maxTermYears);
+    if (s.persons.length === 2 && buy.equityShare != null)
+      buy.equityShare = bounded(buy.equityShare, 0, 1, .5);
+    else delete buy.equityShare;
+    if (buy.resetMonths != null) buy.resetMonths = Math.round(inBounds(buy.resetMonths, 'monthsAway', 0));
+    if (buy.resetRate != null) buy.resetRate = inBounds(buy.resetRate, 'mortgageRate', 0);
     buy.rate = inBounds(buy.rate, 'mortgageRate', 0.04);
     buy.runningCostsMonthly = Math.max(0, num(buy.runningCostsMonthly));
     buy.movingCosts = Math.max(0, num(buy.movingCosts));
     buy.monthsAway = inBounds(buy.monthsAway, 'monthsAway', 0);
     buy.otherDebtMonthly = Math.max(0, num(buy.otherDebtMonthly));
-    buy.collateralValue = Math.max(0, num(buy.collateralValue, buy.price));
+    if (buy.otherDebtMonths != null) buy.otherDebtMonths = inBounds(buy.otherDebtMonths, 'monthsAway', 0);
+    if (buy.collateralValue == null) delete buy.collateralValue;
+    else buy.collateralValue = Math.max(0, num(buy.collateralValue, buy.price));
     // Anything that is not a valid person index means "split it between them".
     if (typeof buy.paidBy !== 'number' || !s.persons[buy.paidBy]) buy.paidBy = 'proportional';
     h.property = { purchase: pickKeys(buy, PURCHASE_KEYS) };
@@ -266,8 +336,13 @@ export function sanitise(s) {
     // Capped by characters, not UTF-16 units, so an emoji is never cut in half.
     p.name = typeof p.name === 'string' && p.name.trim()
       ? Array.from(p.name).slice(0, MAX_NAME_LENGTH).join('') : (i ? 'Partner' : 'You');
-    p.birthYear = inBounds(p.birthYear, 'birthYear', 1990);
+    p.birthYear = Math.round(inBounds(p.birthYear, 'birthYear', 1990));
     p.income = isRecord(p.income) ? p.income : {};
+    for (const key of ['pauseAfterMonths', 'pauseMonths'])
+      if (p[key] != null) p[key] = Math.round(inBounds(p[key], 'monthsAway', 0));
+    for (const key of ['accountReturn', 'brokerageReturn', 'managementFee'])
+      if (p[key] != null) p[key] = inBounds(p[key], 'realReturn', 0);
+    if (p.monthlyFee != null) p.monthlyFee = Math.max(0, num(p.monthlyFee));
     p.income.grossMonthly = Math.max(0, num(p.income.grossMonthly));
     p.income.netMonthly = p.income.netMonthly == null ? null
       : Math.max(0, num(p.income.netMonthly));
@@ -288,17 +363,15 @@ export function sanitise(s) {
     // units, are retained because they answer the statutory 15-year eligibility test.
     delete p.careerStartAge;
     // Accrued coefficient units, from the SKA portal. null means "not known".
-    p.pillar1Units = p.pillar1Units == null ? null
-      : inBounds(p.pillar1Units, 'pillar1Units', 0);
-    p.yearsWorkedEstonia = p.yearsWorkedEstonia == null ? null
-      : inBounds(p.yearsWorkedEstonia, 'serviceYears', 0);
-    p.yearsWorkedEuEea = inBounds(p.yearsWorkedEuEea, 'serviceYears', 0);
+    p.pillar1Units = p.pillar1Units == null ? null : Number(p.pillar1Units);
+    p.yearsWorkedEstonia = p.yearsWorkedEstonia == null ? null : Number(p.yearsWorkedEstonia);
+    p.yearsWorkedEuEea = Number(p.yearsWorkedEuEea ?? 0);
     p.nationalPensionEligible = bool(p.nationalPensionEligible);
     p.pillar3FirstContributionYear = p.pillar3FirstContributionYear == null ? null
-      : inBounds(p.pillar3FirstContributionYear, 'pillar3FirstContributionYear', RATES.year);
+      : Number(p.pillar3FirstContributionYear);
     delete p.annuityMonthlyQuote; // Removed insurer quotes never become fund income.
-    p.fundPensionYears = p.fundPensionYears == null ? null
-      : inBounds(p.fundPensionYears, 'fundPensionYears', 20);
+    p.pillar3PayoutYears = p.pillar3PayoutYears == null ? null : Number(p.pillar3PayoutYears);
+    p.fundPensionYears = p.fundPensionYears == null ? null : Number(p.fundPensionYears);
     p.lifeInsurance = bool(p.lifeInsurance);
     p.lifeInsuranceMonthly = Math.max(0, num(p.lifeInsuranceMonthly));
     p.healthInsurance = bool(p.healthInsurance);
@@ -341,12 +414,13 @@ export function sanitise(s) {
   a.pillarDrawAge = DRAW_AGES.includes(a.pillarDrawAge) ? a.pillarDrawAge : DEFAULTS.pillarDrawAge;
   a.pillarPayout = a.pillarPayout === 'lumpSum' ? 'lumpSum' : 'fundPension';
   a.pensionLumpSumInvestedShare = inBounds(a.pensionLumpSumInvestedShare, 'pensionLumpSumInvestedShare', 0);
-  a.planToAge = inBounds(a.planToAge, 'planToAge', DEFAULTS.planToAge);
+  a.planToAge = Math.ceil(inBounds(a.planToAge, 'planToAge', DEFAULTS.planToAge));
   a.emergencyFundMonths = inBounds(a.emergencyFundMonths, 'emergencyFundMonths', DEFAULTS.emergencyFundMonths);
   a.transactionCostRate = inBounds(a.transactionCostRate, 'transactionCostRate', DEFAULTS.transactionCostRate);
   s.assumptions = pickKeys(a, ASSUMPTION_KEYS);
   s.persons = s.persons.map((p) => pickKeys(p, PERSON_KEYS));
-  s.household = pickKeys(h, ['hasDependents', 'lifeInsurance', 'spending', 'rentalIncomeNetMonthly', 'property']);
+  s.household = pickKeys(h, ['hasDependents', 'lifeInsurance', 'spending', 'rentalIncomeNetMonthly',
+    'property', 'fixedSavingFor', 'fixedSavingMonthly']);
 
   return pickKeys(s, ['version', 'excludeCrypto', 'currentYear', 'household', 'persons', 'assumptions']);
 }

@@ -1,13 +1,8 @@
 // Cross-checks against arithmetic computed OUTSIDE the engine.
 //
-// Every other suite compares the model to itself: invariants check that its
-// figures agree with each other, monotonicity that they move the right way,
-// round-trips that they survive storage. All of them would pass on a model that
-// is consistently and confidently wrong.
-//
-// These do not. Each case sets up a scenario simple enough to have a textbook
+// Each case sets up a scenario simple enough to have a textbook
 // closed-form answer, computes that answer here with a formula written from
-// scratch, and compares. The engine reaches its numbers by walking year by year
+// scratch, and compares. The engine reaches its numbers by walking month by month
 // and bisecting; the formulas below are algebra. Two different routes to the
 // same figure is the only evidence that either is right.
 //
@@ -75,41 +70,49 @@ const PLAIN = (over = {}, assumptions = {}) => sanitise({
   near(at4.fi.number, annualSpend * 25, 1, 'at 4% the target is 25x spending');
 }
 
+function deposits(annual, rate, years) {
+  const months = Math.floor(years * 12);
+  let balance = annual * (years - months / 12);
+  for (let k = 1; k <= months; k++)
+    balance += annual / 12 * (1 + rate) ** (years - k / 12);
+  return balance;
+}
+
 // 2. Time to reach a target, from the future value of an annuity.
 //
 //      T = S(1+r)^n + A((1+r)^n - 1)/r
 //    solved for n:
 //      n = ln((T + A/r) / (S + A/r)) / ln(1+r)
 //
-//    The engine gets there by bisecting a year-by-year walk instead.
+//    The engine gets there by bisecting a month-by-month walk instead.
 {
   const r = simulate(PLAIN());
   const S = r.portfolio.start;                    // starting portfolio
-  const A = r.savings.surplusAfterMove;           // saved per year
+  const A = r.savings.surplusAfterMove / 12;      // saved per month
   const T = r.fi.number;
-  const rate = 0.05;
+  const rate = 1.05 ** (1 / 12) - 1;
   const n = Math.log((T + A / rate) / (S + A / rate)) / Math.log(1 + rate);
-  near(r.timeline.yearsToFi, n, 0.02, 'years to FI matches the annuity formula');
+  near(r.timeline.yearsToFi, n / 12, 0.001, 'years to FI matches the annuity formula');
 }
 
 // 3. How long a pot lasts while being drawn down, in reverse.
 //
-//    The engine draws at the start of each year and grows what is left:
+//    The engine draws at the start of each month and grows what is left:
 //      P(k+1) = (P(k) - W)(1+r)
-//    After N years that is
+//    After N months that is
 //      P(N) = P(1+r)^N - W(1+r)((1+r)^N - 1)/r
-//    Setting P(N) = 0 gives the smallest pot that lasts exactly N years:
+//    Setting P(N) = 0 gives the smallest pot that lasts exactly N months:
 //      P = W(1+r)((1+r)^N - 1) / (r (1+r)^N)
 //
 //    In drawdown mode with no pension, that is precisely what is solved for.
 {
   const r = simulate(PLAIN({}, { portfolioEnd: 'drawdown' }));
-  const W = r.spending.perpetual;
-  const rate = 0.05;
-  const N = Math.round(100 - r.persons[0].ageNow - r.timeline.yearsToFi);
+  const W = r.spending.perpetual / 12;
+  const rate = 1.05 ** (1 / 12) - 1;
+  const N = 12 * (100 - r.persons[0].ageNow - r.timeline.yearsToFi);
   const growth = (1 + rate) ** N;
   const P = (W * (1 + rate) * (growth - 1)) / (rate * growth);
-  near(r.fi.number, P, Math.max(500, P * 0.01),
+  near(r.fi.number, P, 2,
        'drawdown requirement matches the annuity-exhaustion formula');
   checks++;
   if (!(r.fi.atFiDate >= r.fi.number - 1)) {
@@ -135,7 +138,10 @@ const PLAIN = (over = {}, assumptions = {}) => sanitise({
     near(rows[i].need, draw, 0.01, `year ${i + 1} prorates the annual draw`);
     near(rows[i].fromPortfolio, draw, 0.01, `year ${i + 1} takes the prorated draw from the portfolio`);
     near(rows[i].opening, pf, 1, `year ${i + 1} opens where the previous year closed`);
-    pf = (pf - draw) * 1.05 ** rows[i].investedFor; // by hand
+    const months = Math.floor(rows[i].investedFor * 12);
+    const part = rows[i].investedFor - months / 12;
+    pf = (pf - W * part) * 1.05 ** part;
+    for (let m = 0; m < months; m++) pf = (pf - W / 12) * 1.05 ** (1 / 12);
     near(rows[i].closing, pf, 1, `year ${i + 1} closes after the matching year fraction`);
   }
 }
@@ -199,12 +205,12 @@ for (const g of [0.005, 0.01, 0.02]) {
   const p2Balance = 20_000 * (1 + rate) ** yrs;
   const p3Years = p.pillar3DrawYear - 2026;
   const p3Balance = 5_000 * (1 + rate) ** p3Years;
-  const fv = annual * (((1 + rate) ** contributing - 1) / rate);
+  const fv = deposits(annual, rate, contributing);
   const fromContributions = fv * (1 + rate) ** idleYears;
   near(p.pensionAtUnlock, p2Balance + p3Balance + fromContributions, 2,
        'the simulator\'s pot matches compound interest computed longhand');
   // The state's half of it, isolated - so omitting it cannot pass unnoticed.
-  const ownOnly = 36_000 * 0.04 * (((1 + rate) ** contributing - 1) / rate) *
+  const ownOnly = deposits(36_000 * 0.04, rate, contributing) *
     (1 + rate) ** idleYears;
   near(fromContributions - ownOnly, ownOnly, 2,
        'the state contributes exactly as much as a 4% own rate does');
@@ -273,8 +279,8 @@ for (const rentMonthly of [200, 750]) {
 //    2012) is the most-cited table in the field: savings rate against working
 //    years, assuming a 5% real return, a 4% withdrawal rate, starting from zero,
 //    and the same spending before and after. None of that is country-specific -
-//    it is the same arithmetic in Tallinn as in Colorado - so the engine has to
-//    reproduce it. Half a year of tolerance because the table is rounded.
+//    it is the same arithmetic in Tallinn as in Colorado - so we check the rounded
+//    annual benchmark separately from the simulator's monthly result.
 {
   const PUBLISHED = [
     [0.05, 66], [0.10, 51], [0.15, 43], [0.20, 37], [0.25, 32], [0.30, 28],
@@ -304,7 +310,11 @@ for (const rentMonthly of [200, 750]) {
         spendingGrowth: 0, inflation: 0.025, planToAge: 100,
       },
     }));
-    near(r.timeline.yearsToFi, publishedYears, 0.6,
+    const multiple = 25 * (1 - rate) / rate;
+    const monthly = 1.05 ** (1 / 12) - 1;
+    near(r.timeline.yearsToFi, Math.log1p(multiple * 12 * monthly) / Math.log(1.05), .001,
+         `monthly savings at ${rate * 100}% match the closed form`);
+    near(Math.log1p(multiple * .05) / Math.log(1.05), publishedYears, 0.6,
          `a ${rate * 100}% savings rate takes the published ${publishedYears} years`);
     // And the target is the published 25x, since the table assumes 4%.
     near(r.fi.number, NET * (1 - rate) * 25, 1,
@@ -505,7 +515,7 @@ near(pillar1Monthly({ grossAnnual: AVG, futureYears: 40, serviceYears: 40, inPil
   });
   const n = proj.yearsToUnlock;
   const annual = gross * (rate + 0.04);           // own share plus the state's 4%
-  const fv = start * (1 + r) ** n + annual * (((1 + r) ** n - 1) / r);
+  const fv = start * (1 + r) ** n + deposits(annual, r, n);
   near(proj.pot2, fv, 1, 'Pillar II pot matches compound interest computed longhand');
 }
 

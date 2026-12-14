@@ -751,6 +751,20 @@ table.mini tr.explain-row + tr td { border-top: none; }
   border-radius: var(--radius-sm);
   margin-bottom: 12px;
 }
+table.couple { margin: 0; }
+table.couple th, table.couple td { padding: 7px 10px; }
+table.couple thead th { overflow-wrap: anywhere; position: sticky; top: 0;
+  background: var(--color-surface); z-index: 1; }
+table.couple tbody th { min-width: 8.5em; }
+.schedule-wrap:has(> table.couple) { max-height: 34rem; }
+@media (max-width: 560px) {
+  table.mini.couple { font-size: 12px; }
+  table.couple th, table.couple td { padding: 6px 3px; }
+  table.couple tbody th { min-width: 6.7em; }
+  table.couple thead th { min-width: 4.5em; }
+}
+table.couple thead th:last-child { white-space: nowrap; }
+table.couple thead th:not(:first-child) { text-align: right; }
 table.schedule { margin: 0; font-variant-numeric: tabular-nums; }
 table.schedule thead th {
   position: sticky; top: 0; z-index: 1;

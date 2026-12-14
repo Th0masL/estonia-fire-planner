@@ -19,6 +19,29 @@ neither the website nor an offline copy automatically updates legislation.
 
 ## Checked rules
 
+### 13 December 2026 review
+
+These checks apply to the simulator’s 2026 baseline.
+
+- [EMTA payroll rates](https://www.emta.ee/en/private-client/taxes-and-payment/declaration-income/tax-rates) list 22% withholding and monthly exemptions of €700 or €776 at pension age. A net salary alone cannot establish contribution history or insurance.
+- [EMTA investment accounts](https://emta.ee/en/private-client/taxes-and-payment/taxable-income/securities-and-investment-account) compare payments and contributions in date order. The planner reserves estimated tax on withdrawal. It assumes eligible assets and Estonian tax residence.
+- [EMTA Pillar III](https://www.emta.ee/en/private-client/taxes-and-payment/tax-incentives/contributions-supplementary-funded-pension) limits deductions to 15% of qualifying income and €6,000 per year. The planner uses gross salary as an estimate. Other deductions and income can change the refund.
+- [Pensionikeskus](https://www.pensionikeskus.ee/ii-sammas/valjamaksed/valjamaksete-maksustamine/) lists the conditions for tax-free Pillar II fund payments. Check the duration and frequency before relying on that treatment. [SKA](https://www.sotsiaalkindlustusamet.ee/en/pension-and-benefits/pension-amount/pension-and-allowances-rates) lists the €399.24 pension base and €414.10 national pension rate. [Published pension ages](https://www.riigiteataja.ee/et/dyn/121052026015/id/119092025004) cover 2027–2029. Later ages are estimates.
+- [Tervisekassa](https://tervisekassa.ee/en/people/health-insurance/voluntary-health-insurance) lists a €272 monthly voluntary premium. Future premiums and personal coverage remain uncertain.
+- [Eesti Pank](https://www.eestipank.ee/en/financial-stability/requirements-housing-loans) lists the standard 85% loan-to-value limit, 50% debt-service limit and 30-year term. For variable rates, test the higher of 6% and the contract rate. The planner uses this test for mortgages. Only a lender can confirm approval.
+
+The [published pension amendment](https://www.riigiteataja.ee/akt/116102026001)
+and [Ministry guidance](https://www.fin.ee/finantspoliitika-valissuhted/kindlustus-ja-pensionipoliitika/teise-sambaga-taasliitumine)
+resolve the October question on passage and commencement. Check personal transition dates separately.
+[SKA](https://sotsiaalkindlustusamet.ee/en/pension-and-benefits/applying-pension/retirement-age) has published the 2029 pension age.
+
+[EMTA's 2027 table](https://www.emta.ee/ariklient/maksud-ja-tasumine/tulumaks-ja-sotsiaalmaks/maksumaarad)
+lists 22% withholding, monthly exemptions of €700 and €776 at pension age,
+1.6% employee unemployment insurance and a 33% social tax rate.
+The minimum social tax base rises to €946 (€312.18 monthly tax).
+This partial check leaves the 2026 baseline in place. Check 2027 wages, health premiums,
+pension indexation and individual filing rules before applying a new baseline.
+
 ### Plain-English review and pension update — 4 October 2026
 
 Reader-facing guides now explain terminology before using it and state the
@@ -28,9 +51,8 @@ source date or certify every rule, offer or individual's eligibility.
 
 - [Parliament's 30 September announcement](https://www.riigikogu.ee/pressiteated/riigikogu-vottis-vastu-kolm-seadust-kolm-otsust-ja-kaks-avaldust/)
   reports passage of 935 SE and separate future start dates. The pension guide
-  no longer describes the measure only as a second-reading proposal. Promulgation,
-  final published legislation and individual transition cases remain unverified;
-  the consolidated-law page was not readable through the research tool.
+  no longer describes the measure only as a second-reading proposal. The December review above supersedes the October uncertainty about
+  promulgation and commencement. Individual transition dates still need checking.
 - [EMTA's sharing guidance](https://www.emta.ee/en/private-client/taxes-and-payment/tax-incentives/sharing-tax-incentives)
   identifies only unused education expenses as transferable for 2024 and 2025
   income. The pension and household guides distinguish that evidence from
@@ -65,15 +87,16 @@ refresh broker quotes, settle source conflicts or establish personal eligibility
 
 | Category | Examples | How to use the planner |
 |---|---|---|
-| Deliberate model simplifications | Quarterly/event date search; annualized cash flows; aggregate ordinary-account tax; shared pension-market shocks | Treat results as scenarios, not a precise retirement date, tax return or monthly liquidity forecast |
+| Deliberate model simplifications | Quarterly/event date search; monthly cash flows; aggregate ordinary-account tax; shared pension-market shocks | Treat results as scenarios, not a precise retirement date, tax return or monthly liquidity forecast |
 | Personal evidence required | Accrued pension service, eligible payout duration, healthcare dates, account allowances, benefit awards | Enter confirmed records; the calculator cannot certify entitlement from salary or age alone |
 | External verification still open | Conflicting source wording, full insurance terms, mortgage compensation law, individual custody/treaty treatment | Consult the specific authority, contract or adviser; unresolved does not mean tax-free, covered or ineligible |
 | Future or changing inputs | Returns, inflation, later pension ages/rules, fees and executable yields | Revisit assumptions; a dated source check is not a forecast |
 
 Special payroll periods and minimum top-ups, monthly mortgage repricing, company
 accounts and family-benefit entitlement are not silently supplied by this model.
-Insurer annuities and historical-model replay are intentionally outside product
-scope. Completing this documentation pass does not implement those capabilities.
+The [stress tests](risks.md) apply selected past returns to the current plan.
+They do not reconstruct historical tax rules, inflation paths or personal portfolios.
+The planner does not model insurer annuities.
 
 ### Tax overview
 
@@ -515,7 +538,7 @@ transfers, treaty outcomes and historic corrections remain open. No engine chang
 - Pension fund withdrawals and optional lump sums are modeled; insurer annuities are not. Missing eligibility or duration information cannot establish an entitlement.
 - Protected emergency cash is maintained in real euros and excluded from ordinary spending. This is a chosen planning policy.
 - Retirement-date searches use quarterly and event checkpoints with local refinement. They can miss narrow feasible windows; the result is not proof of the globally earliest possible retirement date.
-- Annualized cash flows are not a monthly liquidity forecast. Mortgage repricing and future legal changes are not predicted.
+- The simulator adds savings at month-end and covers retirement spending at the start of each month. A pension that starts partway through a month can only help from that date. Annual rows show monthly averages for the time covered. The model cannot predict exact payment dates, mortgage repricing or future legal changes.
 - Pension service is a salary-based estimate, not a reconstruction of minimum top-ups, state-paid contributions or special qualifying periods.
 - Healthcare dates are user confirmations; waiting periods, annual contract commitments and every temporary coverage interval are not simulated.
 - The separate pension calculator's monthly figure is a simple 20-year division of its projected pot, not the FIRE simulator's supplied-duration fund-withdrawal schedule or a provider quote.

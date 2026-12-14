@@ -19,7 +19,7 @@ test('pension update distinguishes announced changes and preserves section links
   await expect(page.getByText('935 SE on 30 September 2026', { exact: true })).toBeVisible();
   await expect(page.getByText('1 November 2026', { exact: true })).toHaveCount(1);
   await expect(page.getByText('1 January 2028', { exact: true })).toHaveCount(1);
-  await expect(page.getByText(/Promulgation, the final published law/)).toHaveCount(1);
+  await expect(page.getByRole('link', { name: 'published law', exact: true })).toHaveCount(1);
   await page.screenshot({ path: testInfo.outputPath('pension-rule-status.png') });
   await page.goto('/guide/pensions.html#comparing-wrappers');
   await expect(page.locator('#comparing-wrappers')).toHaveCount(1);

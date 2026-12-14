@@ -7,9 +7,9 @@ import { actionPlan } from './rules.js';
 import { RATES, DEFAULTS, ruleYearStatus } from './rates.js';
 import {
   MAX_PERSONS, STORAGE_KEY, BACKUP_KEY, HASH_KEY, BOUNDS, MAX_NAME_LENGTH, MAX_IMPORT_BYTES,
-  blankPerson, blankState, exampleState, encodeState, decodeState, sanitise,
+  blankPerson, blankState, exampleState, encodeState, decodeState, readPlan, amountsInRange, invalidDuration, invalidPensionRecord, sanitise,
 } from './state.js';
-import { eur, pct, pct1, escapeHtml } from './format.js';
+import { MAX_AMOUNT, eur, pct, pct1, escapeHtml, mortgageRatio, fundingGap } from './format.js';
 import { infoBtn, infoRow, infoNote, bindExplain } from './explain.js';
 
 const $ = (id) => document.getElementById(id);
@@ -44,20 +44,62 @@ function fromHash() {
   const h = location.hash.slice(1);
   if (!h.startsWith(HASH_KEY)) return null;
   try {
-    const next = sanitise(decodeState(h.slice(HASH_KEY.length)));
+    const next = readPlan(decodeState(h.slice(HASH_KEY.length)));
     if (next) return next;
   } catch { /* Report malformed payloads without replacing the current plan. */ }
   throw new Error('Could not read the shared plan. Your existing plan has been kept.');
 }
 
+let storedSnapshot = null;
+let storagePaused = false;
+function pauseStorage(message) {
+  storagePaused = true;
+  clearShare();
+  $('storageWarning').hidden = false;
+  $('storageWarning').textContent = message + ' Automatic saving is paused. Export any edits before reloading.';
+}
+
 function load() {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    return raw ? sanitise(JSON.parse(raw)) : null;
-  } catch { return null; }
+    storedSnapshot = localStorage.getItem(STORAGE_KEY);
+    if (storedSnapshot === null) return null;
+    const plan = readPlan(JSON.parse(storedSnapshot));
+    if (plan) return plan;
+  } catch { /* Leave unreadable or newer data untouched. */ }
+  pauseStorage('Could not read the saved plan.');
+  return null;
 }
+
+// Do not overwrite another tab's newer plan, even if its storage event is pending.
+function canSave() {
+  if (storagePaused) return false;
+  try {
+    if (localStorage.getItem(STORAGE_KEY) === storedSnapshot) return true;
+    pauseStorage('Another tab changed or deleted the saved plan.');
+  } catch { pauseStorage('Browser storage unavailable.'); }
+  return false;
+}
+addEventListener('storage', event => {
+  if (event.key === STORAGE_KEY || event.key === null) canSave();
+});
+function clearShare() {
+  $('shareBox').hidden = true;
+  $('shareUrl').value = '';
+}
+
+function hasInvalidAmount() {
+  return invalidDuration(state) || invalidPensionRecord(state) || !amountsInRange(state) || Array.from(document.querySelectorAll('#inputs input[type="number"]'))
+    .some(el => !el.closest('[hidden]') && el.validity.badInput);
+}
+
 function save() {
-  try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch {}
+  clearShare();
+  if (hasInvalidAmount() || !canSave()) return;
+  try {
+    const snapshot = canonicalPlan(state);
+    localStorage.setItem(STORAGE_KEY, snapshot);
+    storedSnapshot = snapshot;
+  } catch { $('storageWarning').hidden = false; }
 }
 
 let shared = null, sharedError = null;
@@ -80,9 +122,16 @@ const isEmptyPlan = (s) => canonicalPlan(s) === canonicalPlan(blankState());
  *  nothing worth keeping - an empty form - so there is nothing to undo, and an
  *  older backup is not overwritten with a blank one. */
 function keepPrevious() {
-  if (isEmptyPlan(state)) return false;
-  previousPlan = JSON.stringify(state);
-  try { localStorage.setItem(BACKUP_KEY, previousPlan); } catch {}
+  let prior = state;
+  if (hasInvalidAmount()) {
+    // An unfinished edit cannot be restored. Keep the last valid save instead.
+    if (!storedSnapshot) return false;
+    try { prior = readPlan(JSON.parse(storedSnapshot)); } catch { return false; }
+  }
+  if (!prior || isEmptyPlan(prior)) return false;
+  previousPlan = canonicalPlan(prior);
+  if (!canSave()) return true;
+  try { localStorage.setItem(BACKUP_KEY, previousPlan); } catch { $('storageWarning').hidden = false; }
   return true;
 }
 
@@ -95,7 +144,7 @@ function undoReplace() {
   // Swap rather than discard, so the plan being undone is not lost either.
   keepPrevious();
   state = back;
-  save(); stateToForm(); render();
+  stateToForm(); save(); render();
   flash('Restored the previous plan.');
 }
 
@@ -103,7 +152,7 @@ function undoReplace() {
 function replacePlan(next, message) {
   const kept = keepPrevious();
   state = next;
-  save(); stateToForm(); render();
+  stateToForm(); save(); render();
   flash(message, true, kept ? undoReplace : null);
 }
 
@@ -128,6 +177,25 @@ function renderPeople() {
         <label>Net salary <span class="u">€/mo, optional</span><input type="number" min="0" step="100" data-i="${i}" data-k="income.netMonthly" value="${p.income.netMonthly ?? ''}"></label>
       </div>
       <p class="hint" id="netHint${i}"></p>
+      <p class="hint">Pillar II employee rate used for this person: ${pct(p.pillar2Rate ?? RATES.pillar2.employeeRates[0])} of gross salary. Entering net pay does not change this rate.</p>
+      <details ${p.pauseMonths || p.managementFee || p.monthlyFee || p.accountReturn != null || p.brokerageReturn != null ? 'open' : ''}>
+        <summary>Salary break, returns and fees</summary>
+        <div class="grid">
+          <label>Break starts after <span class="u">months from now</span><input type="number" ${fieldRange('monthsAway')} data-i="${i}" data-k="pauseAfterMonths" value="${p.pauseAfterMonths ?? ''}" placeholder="0"></label>
+          <label>Break duration <span class="u">months</span><input type="number" ${fieldRange('monthsAway')} data-i="${i}" data-k="pauseMonths" value="${p.pauseMonths ?? ''}" placeholder="0"></label>
+        </div>
+        <p class="hint">A break pauses salary, modeled pension contributions, service and refunds.
+          Other income and insurance costs continue. Pay resumes at the same rate. No benefits are assumed.</p>
+        <div class="grid">
+          ${[['accountReturn', 'Investment account'], ['brokerageReturn', 'Brokerage and crypto'], ['managementFee', 'Extra management fee']].map(([key,label]) =>
+            `<label>${label} <span class="u">%/year</span><input type="number" ${fieldRange('realReturn', 100)} step="0.01" data-percent data-i="${i}" data-k="${key}" value="${p[key] == null ? '' : percentInput(p[key])}" placeholder="${key === 'managementFee' ? '0' : 'Use household rate'}"></label>`).join('')}
+          <label>Trading fee <span class="u">€/month invested</span><input type="number" min="0" step="0.01" data-i="${i}" data-k="monthlyFee" value="${p.monthlyFee ?? ''}" placeholder="0"></label>
+        </div>
+        <p class="hint">Optional real returns override the household rates for accessible investments.
+          Enter only fees missing from those returns. The annual fee applies to these investments,
+          including in market shocks. A fixed target includes only the amount invested. The fee comes from the same surplus before deposit, capped at
+          the amount allocated. Cash and pensions keep their household rates.</p>
+      </details>
 
       <p class="sub">Counted toward FI ${infoBtn('counted-in')}</p>
       ${infoNote('counted-in', `Money you could spend tomorrow, and the only money the FI target is
@@ -153,13 +221,10 @@ function renderPeople() {
         deposits. New investment-account savings increase that allowance; market gains do not.
         Future-investment destination does not move existing holdings.</p>
 
-      <p class="sub">Not counted toward FI ${infoBtn('counted-out')}</p>
-      ${infoNote('counted-out', `Shown so the total is visible, never added to the target. The
-        pension pillars are locked until each person's own unlock date, which is state pension age
-        minus five — no use to a plan that stops working before then. Crypto is left out by choice:
-        untick <em>Exclude crypto</em> under Circumstances to count it, but a plan resting on it is
-        a bet rather than a plan. Excluding both is what makes the answer robust to the two things
-        most likely to disappoint.`)}
+      <p class="sub">Pensions and crypto ${infoBtn('counted-out')}</p>
+      ${infoNote('counted-out', `Pension balances are separate from accessible savings. The selected pension policy
+        controls whether future payments count. Pillar III allows earlier withdrawals subject to tax.
+        The model excludes early taxable exits. Use the crypto checkbox to include or exclude crypto.`)}
       <div class="grid">
         <label>Pillar II balance <span class="u">€</span><input type="number" min="0" step="1000" data-i="${i}" data-k="assets.pillar2" value="${p.assets.pillar2}"></label>
         <label>Pillar III balance <span class="u">€</span><input type="number" min="0" step="1000" data-i="${i}" data-k="assets.pillar3" value="${p.assets.pillar3}"></label>
@@ -169,8 +234,7 @@ function renderPeople() {
       </div>
       <p class="sub">Paying into pensions ${infoBtn('paying-in')}</p>
       ${infoNote('paying-in', `<strong>Pillar III contributions</strong> are money out, not income:
-        they leave what you can invest and land in a pension locked until unlock age, in exchange
-        for a possible income tax refund on the deductible portion. The full payment is invested;
+        they reduce accessible savings and may qualify for an income tax refund. The full payment is invested;
         the salary-only refund estimate excludes other income and deductions. The allowance is
         the lower of ${pct(RATES.pillar3.maxShareOfGross)} of gross and
         ${eur(RATES.pillar3.maxAnnual)}, it is per earner, and it cannot be transferred to a
@@ -192,6 +256,7 @@ function renderPeople() {
         <label ${state.assumptions.pensionPolicy === 'all' ? '' : 'hidden'}>Other EU/EEA service <span class="u">years; official pro-rata result still required</span><input type="number" ${fieldRange('serviceYears')} step="0.1" data-i="${i}" data-k="yearsWorkedEuEea" value="${p.yearsWorkedEuEea ?? 0}"></label>
         <label ${state.assumptions.pensionPolicy === 'all' ? '' : 'hidden'}><input type="checkbox" data-i="${i}" data-k="nationalPensionEligible" ${p.nationalPensionEligible ? 'checked' : ''}> National-pension residence/foreign-pension conditions confirmed</label>
         <label ${state.assumptions.pensionPolicy === 'ignore' || state.assumptions.pillarPayout === 'lumpSum' ? 'hidden' : ''}>Official fund-pension duration <span class="u">years, from Pensionikeskus</span><input type="number" ${fieldRange('fundPensionYears')} step="1" data-i="${i}" data-k="fundPensionYears" value="${p.fundPensionYears ?? ''}"></label>
+        <label ${state.assumptions.pensionPolicy === 'ignore' || state.assumptions.pillarPayout === 'lumpSum' ? 'hidden' : ''}>Pillar III duration override <span class="u">years, blank uses duration above</span><input type="number" ${fieldRange('fundPensionYears')} step="1" data-i="${i}" data-k="pillar3PayoutYears" value="${p.pillar3PayoutYears ?? ''}"></label>
       </div>
       ${infoNote('pension-units', `Your accrued Pillar I coefficient — what the state has actually
         recorded, rather than anything estimated from a career length.
@@ -254,6 +319,12 @@ function renderPeople() {
   $('allocWrap').hidden = state.persons.length < 2;
 }
 
+const allocationPercent = share => Number((share * 100).toPrecision(12));
+function showAllocation() {
+  $('allocOut').textContent = state.persons.map(p =>
+    `${allocationPercent(p.allocationShare)}% ${p.name}`).join(' / ');
+}
+
 function updatePersonLabels() {
   // Every Remove button says whom it removes, and follows the name as it is typed.
   document.querySelectorAll('#people .rm').forEach((b) => {
@@ -262,19 +333,25 @@ function updatePersonLabels() {
 
   // Who funds the house only needs asking when there is more than one person.
   const pb = $('paidByWrap'), sel = $('hPaidBy');
-  pb.hidden = state.persons.length < 2;
+  pb.hidden = $('equityWrap').hidden = state.persons.length < 2;
+  $('equityName').textContent = `Home equity for ${state.persons[0].name} (%) · rest to partner`;
   if (!pb.hidden) {
     const cur = state.household.property?.purchase?.paidBy ?? 'proportional';
-    sel.replaceChildren(new Option('Both, in proportion to cash', 'proportional'),
+    sel.replaceChildren(new Option('Both, by cash and investments', 'proportional'),
       ...state.persons.map((p, i) => new Option(p.name, String(i))));
     sel.value = String(cur);
   }
 
   if (state.persons.length === 2) {
-    const share = Math.round((state.persons[0].allocationShare ?? 0.5) * 100);
-    $('alloc').value = share;
-    $('allocOut').textContent =
-      `${share}% ${state.persons[0].name} / ${100 - share}% ${state.persons[1].name}`;
+    const owner = state.household.fixedSavingFor;
+    $('allocMode').replaceChildren(new Option('Percentage split', 'percent'),
+      ...state.persons.map((p, i) => new Option(`Fixed amount for ${p.name || 'Person ' + (i + 1)}`, String(i))));
+    $('allocMode').value = owner == null ? 'percent' : String(owner);
+    $('allocFixed').hidden = $('allocHelp').hidden = owner == null;
+    $('allocPercent').hidden = owner != null;
+    $('allocAmount').value = state.household.fixedSavingMonthly ?? '';
+    $('alloc').value = allocationPercent(state.persons[0].allocationShare);
+    showAllocation();
   }
 }
 
@@ -298,7 +375,8 @@ const FIELD_BOUNDS = {
   aPotsShare: ['potsCountedShare', 100], aStateShare: ['stateCountedShare', 100],
   aStateEarly: ['statePensionEarlyYears', 1], aLumpInvestedShare: ['pensionLumpSumInvestedShare', 100],
   sChildEnd: ['childCostsEndYear', 1], hTerm: ['termYears', 1], hRate: ['mortgageRate', 100],
-  hMonths: ['monthsAway', 1],
+  hResetMonths: ['monthsAway', 1], hResetRate: ['mortgageRate', 100],
+  hMonths: ['monthsAway', 1], hDebtMonths: ['monthsAway', 1],
 };
 // toFixed trims float noise: 0.2 * 100 is 20.000000000000004.
 const boundShown = (key, scale, end) => +(BOUNDS[key][end] * scale).toFixed(6);
@@ -321,7 +399,12 @@ function markRanges() {
   let bad = 0;
   document.querySelectorAll('#inputs input[type="number"]').forEach((el, n) => {
     const v = el.validity;
-    const out = !el.closest('[hidden]') && (v.rangeUnderflow || v.rangeOverflow || v.badInput);
+    const excessive = Math.abs(el.valueAsNumber) > MAX_AMOUNT && !v.rangeOverflow && !v.rangeUnderflow;
+    const fractional = (el.id === 'aPlanToAge' || el.dataset.k === 'birthYear') &&
+      el.value !== '' && !Number.isInteger(el.valueAsNumber) && !v.rangeUnderflow && !v.rangeOverflow;
+    const duration = ['fundPensionYears', 'pillar3PayoutYears'].includes(el.dataset.k);
+    const firstYear = el.dataset.k === 'pillar3FirstContributionYear';
+    const out = !el.closest('[hidden]') && (((duration || firstYear) && v.stepMismatch) || excessive || fractional || v.rangeUnderflow || v.rangeOverflow || v.badInput);
     let note = el.nextElementSibling?.classList.contains('field-error') ? el.nextElementSibling : null;
     el.setAttribute('aria-invalid', String(!!out));
     if (!out) {
@@ -339,10 +422,27 @@ function markRanges() {
       el.after(note);
       el.setAttribute('aria-describedby', note.id);
     }
+    if (duration || firstYear) {
+      note.textContent = `Enter a whole number from ${el.min} to ${el.max}, or leave blank.`;
+      return;
+    }
+    if (['pillar1Units', 'yearsWorkedEstonia', 'yearsWorkedEuEea'].includes(el.dataset.k)) {
+      note.textContent = `Enter a number from ${el.min} to ${el.max}, or clear the field.`;
+      return;
+    }
+    if (excessive) {
+      note.textContent = 'Amount too large. Enter a smaller value.';
+      return;
+    }
+    if (fractional) {
+      const round = el.id === 'aPlanToAge' ? Math.ceil : Math.round;
+      note.textContent = `Enter a whole year. The plan uses ${round(el.valueAsNumber)}.`;
+      return;
+    }
     const lo = el.min === '' ? null : +el.min, hi = el.max === '' ? null : +el.max;
     const allowed = lo != null && hi != null ? `between ${lo} and ${hi}`
       : lo != null ? `at least ${lo}` : `at most ${hi}`;
-    const used = v.badInput ? 'The plan ignores it'
+    const used = v.badInput ? 'Complete this number to resume calculation and saving'
       : el.dataset.k === 'healthCoverageFromYear' ? 'The plan ignores this year'
       : `The plan uses ${v.rangeUnderflow ? lo : hi}`;
     note.textContent = `Must be ${allowed}. ${used} until it is changed.`;
@@ -353,20 +453,25 @@ function markRanges() {
 /** When no FI date exists, name the input responsible if one stands out. */
 function whyNoFi(sim, a, onTrack, badFields) {
   const why = [];
-  if (!sim.fi.bridging && a.spendingGrowth >= a.swr) {
+  if (sim.house?.firstGapMonth) {
+    why.push(`Cash and investments first fall short in month ${sim.house.firstGapMonth}, before the purchase payment. Review income, spending and any unpaid break before estimating what is available for the home.`);
+  } else if (sim.house?.fundingShortfall > 0) {
+    why.push(`The home purchase is short by ${fundingGap(sim.house.fundingShortfall)} including the emergency reserve. Review the deposit, costs and purchase date.`);
+  } else if (Number.isFinite(sim.fi.yearsSolved) && sim.fi.bufferYears) {
+    const beyond = sim.currentYear + sim.fi.yearsSolved + sim.fi.bufferYears >= sim.timeline.planEndYear;
+    why.push(`The plan works ${sim.fi.yearsSolved ? 'in ' + countdown(sim.fi.yearsSolved) : 'today'} before extra work. Adding ${sim.fi.bufferYears} ${sim.fi.bufferYears === 1 ? 'year' : 'years'} ${beyond ? 'reaches or passes the end of the plan' : 'leaves the later retirement date unfunded'}. Review “Work on past the FI date”.`);
+  } else if (!sim.fi.bridging && a.spendingGrowth >= a.swr) {
     why.push(`<strong>Spending growth</strong> (${pct1(a.spendingGrowth)} a year) is at or above
       the <strong>withdrawal rate</strong> (${pct1(a.swr)}), so no portfolio of any size can hold
       the capital floor. Review the spending-growth assumption, or choose <em>Last until the planning age</em>.`);
-  } else if (!onTrack && sim.income.householdNetIncome <= 0) {
-    why.push(`No one has an income entered, and the assets alone do not cover spending to age
-      ${a.planToAge}. Enter a <strong>gross salary</strong>, or check the balances.`);
+  } else if (!onTrack && sim.income.incomeAfterMove <= 0) {
+    why.push(`The modeled income and assets do not cover spending to age
+      ${a.planToAge}. Check any salary breaks and the balances.`);
   } else if (!onTrack) {
-    why.push(`<strong>Spending</strong> is higher than income, so nothing is saved, and the
-      assets alone do not cover the plan to age ${a.planToAge}.`);
+    why.push(`The budget shows no surplus ${sim.house ? 'at purchase' : 'today'}. The projection includes later budget changes and found no funded date through age ${a.planToAge}.`);
   } else {
-    why.push(`At this saving rate the portfolio does not reach the target within the planning
-      horizon. Spending, savings and the <strong>real return</strong>
-      (${pct1(a.realReturn)}) move the date the most.`);
+    why.push(`No tested date covered the full plan. A positive surplus today may still leave too little
+      to cover later costs. Check the timing of expenses, pension income and investment returns.`);
   }
   if (badFields) {
     why.push(`${badFields === 1 ? 'One field is' : `${badFields} fields are`} outside the allowed
@@ -377,20 +482,30 @@ function whyNoFi(sim, a, onTrack, badFields) {
 
 /** Each person's official fund-pension duration, as entered. */
 function payoutYearsText(persons) {
-  const one = (p) => (p.payoutYears == null ? 'duration not supplied' : `${p.payoutYears.toFixed(0)} years`);
-  return persons.length === 1 ? one(persons[0])
-    : persons.map((p) => `${escapeHtml(p.name)} ${one(p)}`).join(', ');
+  return persons.filter(p => p.fundPayments.length).map(p => {
+    const terms = p.fundPayments.map(f => f.duration);
+    const text = terms.length === 2 && terms[0] === terms[1]
+      ? `${terms[0]} years`
+      : p.fundPayments.map(f => `Pillar ${f.pillar} ${f.duration} years`).join(', ');
+    return persons.length === 1 ? text : `${escapeHtml(p.name)} ${text}`;
+  }).join(' · ');
+}
+
+function missingTermsText(persons) {
+  return persons.filter(p => !p.pensionTermsKnown)
+    .map(p => `${escapeHtml(p.name)} (Pillar ${p.missingDurations.join(' and ')})`).join(', ');
 }
 
 // -------------------------------------------------------------- form binding
 
 const HOUSE = {
   hPrice: 'price', hDeposit: 'deposit', hTerm: 'termYears',
+  hResetMonths: 'resetMonths', hResetRate: 'resetRate',
   hRate: 'rate', hRunning: 'runningCostsMonthly', hMonths: 'monthsAway',
-  hMoving: 'movingCosts', hCollateral: 'collateralValue', hOtherDebt: 'otherDebtMonthly',
+  hMoving: 'movingCosts', hCollateral: 'collateralValue', hOtherDebt: 'otherDebtMonthly', hDebtMonths: 'otherDebtMonths',
 };
 
-function formToState() {
+function formToState(changedId) {
   const h = state.household;
   h.spending.housing = +$('sHousing').value || 0;
   h.spending.childCosts = +$('sChild').value || 0;
@@ -409,16 +524,17 @@ function formToState() {
     const n = Number(raw);
     return Number.isFinite(n) ? n : fallback;
   };
-  state.assumptions.realReturn = field('aReturn', DEFAULTS.realReturn * 100) / 100;
-  state.assumptions.brokerageRealReturn = field('aBrokerageReturn', DEFAULTS.realReturn * 100) / 100;
-  state.assumptions.cashRealReturn = field('aCashReturn', DEFAULTS.cashRealReturn * 100) / 100;
+  // Never reconstruct untouched rates from formatted percentage fields.
+  if (changedId === 'aReturn') state.assumptions.realReturn = field('aReturn', DEFAULTS.realReturn * 100) / 100;
+  if (changedId === 'aBrokerageReturn') state.assumptions.brokerageRealReturn = field('aBrokerageReturn', DEFAULTS.realReturn * 100) / 100;
+  if (changedId === 'aCashReturn') state.assumptions.cashRealReturn = field('aCashReturn', DEFAULTS.cashRealReturn * 100) / 100;
   state.assumptions.retirementCashReserve = Math.max(0, Math.min(1e9, field('aRetirementReserve', 0)));
-  state.assumptions.swr = field('aSwr', DEFAULTS.swr * 100) / 100;
+  if (changedId === 'aSwr') state.assumptions.swr = field('aSwr', DEFAULTS.swr * 100) / 100;
   state.assumptions.planToAge = field('aPlanToAge', DEFAULTS.planToAge);
-  state.assumptions.spendingGrowth = field('aSpendGrowth', 0) / 100;
+  if (changedId === 'aSpendGrowth') state.assumptions.spendingGrowth = field('aSpendGrowth', 0) / 100;
   state.assumptions.bufferYears = field('aBufferYears', 0);
-  state.assumptions.inflation = field('aInflation', DEFAULTS.inflation * 100) / 100;
-  state.assumptions.transactionCostRate = field('aTransactionCosts', DEFAULTS.transactionCostRate * 100) / 100;
+  if (changedId === 'aInflation') state.assumptions.inflation = field('aInflation', DEFAULTS.inflation * 100) / 100;
+  if (changedId === 'aTransactionCosts') state.assumptions.transactionCostRate = field('aTransactionCosts', DEFAULTS.transactionCostRate * 100) / 100;
   state.assumptions.emergencyFundMonths = field('aEmergencyMonths', DEFAULTS.emergencyFundMonths);
   // Counting Pillar I needs a career length, so that field comes and goes with
   // the policy. Safe to re-render here: focus is on the select, not on a card.
@@ -429,10 +545,10 @@ function formToState() {
   state.assumptions.pillarDrawAge = $('aPillarDrawAge').value || 'unlock';
   const payoutBefore = state.assumptions.pillarPayout;
   state.assumptions.pillarPayout = $('aPillarPayout').value;
-  state.assumptions.pensionLumpSumInvestedShare = field('aLumpInvestedShare', 0) / 100;
+  if (changedId === 'aLumpInvestedShare') state.assumptions.pensionLumpSumInvestedShare = field('aLumpInvestedShare', 0) / 100;
   if (payoutBefore !== state.assumptions.pillarPayout) renderPeople();
-  state.assumptions.potsCountedShare = field('aPotsShare', 100) / 100;
-  state.assumptions.stateCountedShare = field('aStateShare', 100) / 100;
+  if (changedId === 'aPotsShare') state.assumptions.potsCountedShare = field('aPotsShare', 100) / 100;
+  if (changedId === 'aStateShare') state.assumptions.stateCountedShare = field('aStateShare', 100) / 100;
   state.assumptions.statePensionEarlyYears = field('aStateEarly', 0);
   // Only meaningful once something is being counted.
   $('drawAgeWrap').hidden = state.assumptions.pensionPolicy === 'ignore';
@@ -445,9 +561,17 @@ function formToState() {
   if ($('buying').checked) {
     const p = h.property?.purchase || {};
     for (const [id, key] of Object.entries(HOUSE)) {
+      if ((['hCollateral','hDebtMonths','hResetRate','hResetMonths'].includes(id)) && $(id).value === '') {
+        delete p[key];
+        continue;
+      }
       const v = +$(id).value || 0;
-      p[key] = key === 'rate' ? v / 100 : v;
+      if (key === 'rate' || key === 'resetRate') {
+        if (changedId === id || p[key] == null) p[key] = v / 100;
+      } else p[key] = v;
     }
+    if (state.persons.length !== 2 || $('hEquity').value === '') delete p.equityShare;
+    else if (changedId === 'hEquity' || p.equityShare == null) p.equityShare = +$('hEquity').value / 100;
     const pb = $('hPaidBy').value;
     p.paidBy = pb === 'proportional' || pb === '' ? 'proportional' : Number(pb);
     h.property = { purchase: p };
@@ -456,6 +580,10 @@ function formToState() {
   }
 }
 
+const percentInput = (rate) => {
+  const value = Number((rate * 100).toPrecision(15));
+  return Number.isInteger(value) ? value.toFixed(1) : String(value);
+};
 function stateToForm() {
   const h = state.household;
   $('sHousing').value = h.spending.housing;
@@ -466,22 +594,22 @@ function stateToForm() {
   $('otherIncome').value = h.rentalIncomeNetMonthly;
   $('hasDependents').checked = !!h.hasDependents;
   $('excludeCrypto').checked = state.excludeCrypto !== false;
-  $('aReturn').value = (state.assumptions.realReturn * 100).toFixed(1);
-  $('aBrokerageReturn').value = ((state.assumptions.brokerageRealReturn ?? DEFAULTS.realReturn) * 100).toFixed(1);
-  $('aCashReturn').value = +((state.assumptions.cashRealReturn ?? DEFAULTS.cashRealReturn) * 100).toFixed(2);
+  $('aReturn').value = percentInput(state.assumptions.realReturn);
+  $('aBrokerageReturn').value = percentInput(state.assumptions.brokerageRealReturn ?? DEFAULTS.realReturn);
+  $('aCashReturn').value = percentInput(state.assumptions.cashRealReturn ?? DEFAULTS.cashRealReturn);
   $('aRetirementReserve').value = state.assumptions.retirementCashReserve ?? 0;
-  $('aSwr').value = (state.assumptions.swr * 100).toFixed(2);
+  $('aSwr').value = percentInput(state.assumptions.swr);
   $('aPlanToAge').value = state.assumptions.planToAge ?? DEFAULTS.planToAge;
-  $('aSpendGrowth').value = +((state.assumptions.spendingGrowth ?? 0) * 100).toFixed(2);
+  $('aSpendGrowth').value = percentInput(state.assumptions.spendingGrowth ?? 0);
   $('aBufferYears').value = state.assumptions.bufferYears ?? 0;
-  $('aInflation').value = +((state.assumptions.inflation ?? DEFAULTS.inflation) * 100).toFixed(2);
-  $('aTransactionCosts').value = +((state.assumptions.transactionCostRate ?? DEFAULTS.transactionCostRate) * 100).toFixed(2);
+  $('aInflation').value = percentInput(state.assumptions.inflation ?? DEFAULTS.inflation);
+  $('aTransactionCosts').value = percentInput(state.assumptions.transactionCostRate ?? DEFAULTS.transactionCostRate);
   $('aEmergencyMonths').value = state.assumptions.emergencyFundMonths ?? DEFAULTS.emergencyFundMonths;
   $('aPensionPolicy').value = state.assumptions.pensionPolicy || 'ignore';
   $('aPortfolioEnd').value = state.assumptions.portfolioEnd || 'perpetual';
   $('aPillarDrawAge').value = state.assumptions.pillarDrawAge || 'unlock';
-  $('aPotsShare').value = +((state.assumptions.potsCountedShare ?? 1) * 100).toFixed(0);
-  $('aStateShare').value = +((state.assumptions.stateCountedShare ?? 1) * 100).toFixed(0);
+  $('aPotsShare').value = percentInput(state.assumptions.potsCountedShare ?? 1);
+  $('aStateShare').value = percentInput(state.assumptions.stateCountedShare ?? 1);
   $('aStateEarly').value = state.assumptions.statePensionEarlyYears ?? 0;
   $('drawAgeWrap').hidden = (state.assumptions.pensionPolicy || 'ignore') === 'ignore';
   $('payoutWrap').hidden = (state.assumptions.pensionPolicy || 'ignore') === 'ignore';
@@ -498,10 +626,11 @@ function stateToForm() {
   const p = h.property?.purchase || {
     price: 300000, deposit: 60000, termYears: 30, rate: 0.04,
     runningCostsMonthly: 300, monthsAway: 12, movingCosts: 10000,
-    collateralValue: 300000, otherDebtMonthly: 0,
+    otherDebtMonthly: 0,
   };
+  $('hEquity').value = p.equityShare == null ? '' : percentInput(p.equityShare);
   for (const [id, key] of Object.entries(HOUSE)) {
-    $(id).value = key === 'rate' ? (p[key] * 100).toFixed(1) : p[key];
+    $(id).value = p[key] == null ? '' : ['rate', 'resetRate'].includes(key) ? percentInput(p[key]) : p[key];
   }
   renderPeople();
 }
@@ -513,6 +642,48 @@ function stateToForm() {
  * page's colours and works with no dependencies. When there are two people the
  * area is split to show who owns what.
  */
+function coupleOverview(sim) {
+  const people = sim.persons;
+  if (people.length !== 2) return '';
+  const header = label => `<thead><tr><th scope="col">${label}</th>${people.map((p,i) =>
+    `<th scope="col">${escapeHtml(p.name || 'Person ' + (i+1))}</th>`).join('')}<th scope="col">Household</th></tr></thead>`;
+  const row = (label, values, format = eur) => {
+    const total = values.some(v => v == null) ? null : values[0] + values[1];
+    return `<tr><th scope="row">${label}</th>${[...values, total].map(v =>
+      `<td>${v == null ? '—' : format(v)}</td>`).join('')}</tr>`;
+  };
+  const atFi = people.map(p => p.portfolioAtFi);
+  const total = atFi[0] + atFi[1];
+  const reached = Number.isFinite(sim.timeline.yearsToFi);
+  return `<h3>Household overview</h3>
+    <div class="schedule-wrap" tabindex="0" role="region" aria-label="Household overview">
+    <table class="mini couple">${header('Today’s euros')}<tbody>
+      ${row('Net salary per month', sim.income.perPerson.map(v => v / 12))}
+      ${row('New investments per month', sim.savings.monthlyByOwner)}
+      ${row('Accessible portfolio now', people.map(p => p.startPortfolio))}
+      ${row('Pension funds now', sim.portfolio.perPerson.map(p => p.pensionNow))}
+      ${reached ? row('Accessible portfolio at FI', atFi) +
+        row('Ownership at FI', atFi.map(v => total > 0 ? v / total : null), pct1) +
+        row('Pillar II at draw', people.map(p => p.pillar2AtDraw)) +
+        row('Pillar III at draw', people.map(p => p.pillar3DrawYear == null ? null : p.pillar3AtDraw)) +
+        (sim.fi.policy === 'all' ? row('Pillar I counted per month at start', people.map(p =>
+          p.serviceYearsKnown && p.pillar1UnitsKnown ? p.statePensionIncome / 12 : null)) : '') : ''}
+    </tbody></table></div>
+    <p class="hint">Monthly amounts use today’s budget. Ownership is measured before pension transfers.
+      Fund projections are gross amounts at each person’s draw date. Totals can span different dates.
+      A dash means no estimate is available.</p>
+    ${reached ? `<details><summary>Projected net worth through FI</summary>
+      <p class="hint">Accessible balances plus gross Pillar II and III funds before withdrawals.
+        ${sim.house?.equityShare != null
+          ? 'Includes your split of home equity at constant real value less the outstanding mortgage.'
+          : 'Excludes property and its mortgage. Enter a home equity split to include a planned purchase.'}
+        Excludes other debts, unentered assets and future state pension income. These estimates do not increase spendable FIRE assets.</p>
+      <div class="schedule-wrap" tabindex="0" role="region" aria-label="Projected net worth through FI">
+        <table class="mini couple">${header('Year')}<tbody>${sim.timeline.wealth.map(w =>
+          row(w.years === sim.timeline.yearsToFi ? 'At FI' : sim.currentYear + w.years, w.perPerson)).join('')}</tbody></table>
+      </div></details>` : ''}`;
+}
+
 function chart(sim) {
   const t = sim.timeline;
   if (!Number.isFinite(t.yearsToFi)) return '';
@@ -532,7 +703,7 @@ function chart(sim) {
   const series = sim.persons.map((p, i) => ({ name: p.name, at: (y) => sampleAt(i, y) }));
   const totalAt = (y) => series.reduce((acc, s) => acc + s.at(y), 0);
 
-  const yMax = Math.max(sim.fi.number, totalAt(span)) * 1.08;
+  const yMax = Math.max(1, sim.fi.number, totalAt(span), ...samples.map(s => s.total)) * 1.08;
   const x = (y) => PAD.l + (y / span) * (W - PAD.l - PAD.r);
   const yy = (v) => H - PAD.b - (v / yMax) * (H - PAD.t - PAD.b);
 
@@ -567,19 +738,17 @@ function chart(sim) {
 
   const fiY = yy(sim.fi.number);
   const cx = x(t.yearsToFi);
+  const monthlyNeed = row => row.need / (12 * row.investedFor);
 
   return `
     ${sim.schedule.length ? `
     <h3>Where the money comes from, year by year ${infoBtn('schedule')}</h3>
     ${infoNote('schedule', `Every year from the day you stop working to age ${sim.assumptions.planToAge},
-      with recurring income and spending in euros per month. Lump-sum proceeds and their tax
-      are annual totals, while cash and investment columns are balances. This is the actual drawdown the FI date was solved against, not an
-      illustration — the portfolio column is what is being taken out, and the last column is what
-      remains after that year's withdrawal and growth. Rows where the composition changes are
-      marked; those are the dates the whole plan turns on. The columns are <em>sources</em> and
-      <em>Spending</em> is what they have to cover, so they need not add up to it — in a year where
-      the pension alone covers everything the portfolio contributes nothing, and anything beyond
-      that shows as <em>Spare</em>. Cash and investments earn their separate returns.
+      with recurring income and spending averaged over the months in each row. The first
+      row can cover less than a year. Lump sums and taxes are totals for that row.
+      Cash and investments show closing balances after withdrawals and growth.
+      The portfolio covers any gap when it occurs. A pension starting in April cannot
+      pay January's bills, so the same row can show both withdrawals and spare pension income.
       The cash column includes the protected reserve, which cannot fund ordinary spending.
       Balances are totals, not monthly amounts. The final balance includes any protected reserve:
       ${sim.fi.bridging
@@ -609,7 +778,7 @@ function chart(sim) {
         // A row is a milestone when the mix of sources changes.
         const shape = (r) => r && `${r.fromPots > 0.5}|${r.fromState > 0.5}|${r.health > 0.5}`;
         const turn = !prev || shape(row) !== shape(prev);
-        const mo = (v) => (v > 0.5 ? eur(v / 12) : '—');
+        const mo = (v) => (v / row.investedFor > 0.5 ? eur(v / (12 * row.investedFor)) : '—');
         return `<tr class="${turn ? 'turn' : ''}">
           <td>${row.year}</td>
           <td>${row.ages.map((a) => a.toFixed(0)).join(' · ')}</td>
@@ -617,7 +786,7 @@ function chart(sim) {
           ${sim.fi.countsPots ? `<td>${mo(row.fromPots)}</td>` : ''}
           ${sim.fi.countsPots && sim.fi.pillarPayout === 'lumpSum' ? `<td>${eur(row.lumpNet)}</td><td>${eur(row.lumpTax)}</td>` : ''}
           ${sim.fi.policy === 'all' ? `<td>${mo(row.fromState)}</td>` : ''}
-          <td>${eur(row.need / 12)}</td>
+          <td>${eur(monthlyNeed(row))}</td>
           ${spare ? `<td class="${row.unusedPension > 0.5 ? 'spare' : ''}">${mo(row.unusedPension)}</td>` : ''}
           <td>${eur(row.cash)}</td><td>${eur(row.investments)}</td><td>${eur(row.closing)}</td>
           <td>${eur(row.investmentTax)}</td>
@@ -627,25 +796,16 @@ function chart(sim) {
     </table>
     </div>`;
     })()}
-    <p class="hint">${sim.fi.spendingGrowth
-      ? `Spending starts at ${eur(sim.spending.perpetual / 12)}/month and rises
-         ${pct1(sim.fi.spendingGrowth)} a year <em>above inflation</em>, which is why the total
-         column climbs`
-      : `Spending is ${eur(sim.spending.perpetual / 12)}/month throughout`}${sim.spending.healthYears > 0.5
-      ? `, plus ${eur(sim.spending.healthAtFi / 12)}/month for health cover until a confirmed coverage start, or through the planning horizon` : ''}
-      — <strong>in today's money</strong>. A flat column does not mean spending never rises: it
-      means it rises <em>exactly</em> with prices, so it buys the same basket. In the euros of the
-      day, that ${eur(sim.schedule[sim.schedule.length - 1].need / 12)} in
-      ${sim.schedule[sim.schedule.length - 1].year} is about
-      ${eur(sim.schedule[sim.schedule.length - 1].need / 12 *
-            (1 + sim.fi.inflation) ** (sim.schedule[sim.schedule.length - 1].year - sim.currentYear))}
-      at ${pct1(sim.fi.inflation)} inflation. Only <em>Spending growth</em>, currently
-      ${pct1(sim.fi.spendingGrowth)}, makes this column move — that is the cost of the same life
-      rising faster than everything else. The portfolio column falls as pension income arrives and
+    <p class="hint">Spending is shown <strong>in today's money</strong>. It can change as
+      payments start or end. Spending growth of ${pct1(sim.fi.spendingGrowth)} a year above
+      inflation applies to living expenses and health cover. Rental income stays flat in real
+      terms. At ${pct1(sim.fi.inflation)} inflation, the final row's
+      ${eur(monthlyNeed(sim.schedule[sim.schedule.length - 1]))}/month would be about
+      ${eur(monthlyNeed(sim.schedule[sim.schedule.length - 1]) * (1 + sim.fi.inflation) **
+        (sim.schedule[sim.schedule.length - 1].year - sim.currentYear))} in that year's euros.
+      The portfolio column falls as pension income arrives and
       rises again if it stops.${sim.schedule.some((r) => r.unusedPension > 0.5)
-        ? ` <strong>Spare</strong> is pension income beyond what the plan needs that year. It is not
-           reinvested here: assuming you would keep earning ${pct1(sim.assumptions.realReturn)} real
-           on it into your eighties would flatter the plan, so it is left out. Read it as headroom.`
+        ? ` <strong>Spare</strong> is pension income left after covering spending when the payment arrives. The simulation leaves it uninvested and excludes it from later spending.`
         : ''}</p>` : ''}
 
     <h3>Getting there</h3>
@@ -673,6 +833,19 @@ function render() {
   $('ruleYearStatus').textContent = ruleStatus.message;
   $('ruleYearStatus').className = ruleStatus.mismatch ? 'alert' : 'hint';
   const badFields = markRanges();
+  const invalidAmount = hasInvalidAmount();
+  $('share').disabled = $('export').disabled = invalidAmount;
+  if (invalidAmount) {
+    $('headline').innerHTML = invalidDuration(state)
+      ? '<p role="alert">Correct the fund duration or clear it before calculating or saving. The duration fields appear when you count pensions and select fund withdrawals.</p>'
+      : invalidPensionRecord(state)
+      ? '<p role="alert">Correct or clear the pension record before calculating or saving. Check the first Pillar III contribution year. Select the option that counts the state pension to check pension units and service years.</p>'
+      : '<p role="alert">A number is incomplete or too large to calculate reliably. Correct it to resume calculation and saving.</p>';
+    for (const id of ['chart', 'plan', 'pensionEffectHint', 'allocPreview', 'allocWarning', 'mortgageEcho', 'returnHint'])
+      $(id).textContent = '';
+    for (const hint of document.querySelectorAll('[id^="netHint"]')) hint.textContent = '';
+    return;
+  }
   let sim, noPensionSim, plan, clean;
   try {
     const currentYear = new Date().getFullYear();
@@ -705,13 +878,31 @@ function render() {
     return;
   }
 
+  $('allocPreview').textContent = sim.persons.length === 2
+    ? 'Monthly investments at current income and expenses — ' + sim.persons.map((p, i) =>
+      `${p.name || 'Person ' + (i + 1)} ${eur(sim.savings.monthlyByOwner[i])}`).join(' · ')
+    : '';
+
+  const gap = sim.savings.firstSavingGap;
+  $('allocWarning').hidden = !gap;
+  $('allocWarning').textContent = gap
+    ? `Target shortfall in ${sim.currentYear + Math.floor(gap.month / 12)}, month ${gap.month % 12 + 1}. Only ${eur(gap.available)}/month is available for ${sim.persons[clean.household.fixedSavingFor].name}.`
+    : '';
+
   // Show the take-home the model is actually using. Everything downstream -
   // savings rate, surplus, the FI date - is built on it, and leaving it unstated
   // means nobody can check it against a payslip or tell when to override it.
   sim.persons.forEach((p, i) => {
     const el = $(`netHint${i}`);
     if (!el) return;
-    if (!p.grossAnnual) { el.textContent = ''; return; }
+    if (p.pauseMonths && !p.pauseAfterMonths) {
+      el.textContent = 'Salary is paused for the first ' + p.pauseMonths + ' months.';
+      return;
+    }
+    if (p.grossAnnual === 0) {
+      el.textContent = p.netAnnual > 0 ? 'Net pay counts towards the budget. Enter gross salary to estimate pension contributions and service. Check health cover separately.' : '';
+      return;
+    }
     el.innerHTML = p.income.netMonthly != null
       ? `Using your figure of <strong>${eur(p.income.netMonthly)}</strong>/mo instead of the
          ${eur(p.tax.net / 12)}/mo the tax rules give. Clear the field to go back to the model.`
@@ -763,10 +954,9 @@ function render() {
       if (!sim.fi.countsPots) {
         messages.push('Pillars II and III are set to 0%, so their income is not counted.');
       } else {
-        const missingTerms = sim.portfolio.perPerson.some((p) =>
-          p.pensionAtUnlock > 1 && !p.pensionTermsKnown);
+        const missingTerms = missingTermsText(sim.persons);
         if (missingTerms) {
-          messages.push(`Pillars II and III cannot affect the result for one or more people yet. Enter the official fund-pension duration under <strong>Paying into pensions</strong>.`);
+          messages.push(`Fund payments excluded for ${missingTerms}. Enter the official fund-pension duration under <strong>Paying into pensions</strong>.`);
         }
       }
 
@@ -781,7 +971,7 @@ function render() {
       if (!sim.fi.bridging && sim.fi.pillarPayout === 'lumpSum') {
         messages.push('<strong>Capital-floor mode is selected.</strong> A counted net lump sum adds accessible capital when received; it is not permanent income and does not reduce the spending-based capital floor. Future receipts cannot satisfy that floor before they arrive.');
       } else if (!sim.fi.bridging) {
-        messages.push('<strong>Capital-floor mode is selected.</strong> Pillars II and III are not permanent indexed income, so they cannot by themselves lower the headline FI number or date. Only a countable indexed state pension can lower that floor. Choose <strong>Last until the planning age</strong> if the portfolio may be spent down as pensions take over.');
+        messages.push('<strong>Capital-floor mode is selected.</strong> Temporary pension payments can cover dated expenses. Only eligible state income reduces the floor. We discount each future state pension at the withdrawal rate until payments begin. Choose <strong>Last until the planning age</strong> if the portfolio may be spent down as pensions take over.');
       } else if (!messages.length) {
         messages.push('<strong>Pension settings are active.</strong> They are included in both the amount needed when work stops and the calculated FI date.');
       }
@@ -813,8 +1003,8 @@ function render() {
   const onTrack = sim.savings.surplusAfterMove > 0;
   // A shortfall worth a fifth of a percent of income is a rounding error, not a
   // crisis. Say so proportionately rather than sounding the same alarm.
-  const gapShare = sim.income.householdNetIncome > 0
-    ? -sim.savings.surplusAfterMove / sim.income.householdNetIncome : 1;
+  const gapShare = sim.income.incomeAfterMove > 0
+    ? -sim.savings.surplusAfterMove / sim.income.incomeAfterMove : 1;
   const marginal = !onTrack && gapShare < 0.02;
   const reachable = Number.isFinite(t.yearsToFi);
 
@@ -825,9 +1015,10 @@ function render() {
       .map((x) => `${escapeHtml(x.name)} age ${x.age.toFixed(0)}`).join(' · ');
     return `FI ${Math.round(scenario.timeline.fiYear)} · ${ages}`;
   };
+  const enteredPercent = rate => Number(percentInput(rate)) + '%';
   const pensionTrust = sim.fi.policy === 'all'
-    ? `Pillars II & III at ${pct(sim.fi.potsShare)} · Pillar I at ${pct(sim.fi.stateShare)}`
-    : `Pillars II & III at ${pct(sim.fi.potsShare)}`;
+    ? `Pillars II & III at ${enteredPercent(sim.fi.potsShare)} · Pillar I at ${enteredPercent(sim.fi.stateShare)}`
+    : `Pillars II & III at ${enteredPercent(sim.fi.potsShare)}`;
   const pensionComparison = noPensionSim ? `
     <h3 class="scenario-title">The same plan, with and without pension benefits</h3>
     <div class="scenario-compare" aria-label="FIRE comparison with and without pension benefits">
@@ -856,13 +1047,15 @@ function render() {
         ? (t.agesAtFi.length > 1
             ? `<b>${Math.round(t.fiYear)}</b><span>FI year · ${t.agesAtFi.map((a) => `${escapeHtml(a.name)} ${a.age.toFixed(0)}`).join(', ')}</span><span class="stat-sub">${countdown(t.yearsToFi)} to go</span>`
             : `<b>${t.fiAge.toFixed(0)}</b><span>age at FI · ${Math.round(t.fiYear)}</span><span class="stat-sub">${countdown(t.yearsToFi)} to go</span>`)
-        : `<b>—</b><span>${onTrack ? 'not reached' : marginal ? 'break-even' : 'spending exceeds income'}</span>`}</div>
+        : `<b>—</b><span>${Number.isFinite(sim.fi.yearsSolved) ? 'check extra work period' : sim.house?.fundingShortfall > 0 ? 'purchase unfunded' : 'not reached'}</span>`}</div>
       <div class="stat"><b>${pct(sim.savings.rateAfterMove)}</b><span>savings rate ${infoBtn('stat-rate')}</span></div>
-      <div class="stat ${onTrack || marginal ? '' : 'stat-warn'}"><b>${eur(sim.savings.surplusAfterMove)}</b><span>${onTrack ? 'saved per year' : 'short each year'}</span></div>
+      <div class="stat ${onTrack || marginal ? '' : 'stat-warn'}"><b>${eur(sim.savings.surplusAfterMove)}</b><span>${sim.savings.transactionFees > .005 ? 'surplus before trades' : onTrack ? 'saved per year' : 'short each year'}</span></div>
     </div>
 
     ${reachable ? '' : `<p class="alert alert-soft" id="fiBlocker">${whyNoFi(sim, clean.assumptions, onTrack, badFields)}</p>`}
 
+    ${sim.house ? '<p class="hint">Savings figures use the budget at purchase, including any salary break at that date.</p>' : ''}
+    ${sim.savings.transactionFees > .005 ? `<p class="hint">The annual surplus includes ${eur(sim.savings.transactionFees)} of trading fees. Net investments at this rate are ${eur(sim.savings.surplusAfterMove - sim.savings.transactionFees)}/year.</p>` : ''}
     <p class="hint" id="fiEstimateHint">FI timing is an estimate under your assumptions, not a
       market forecast. Displayed years and ages are rounded summaries, not instructions to retire
       at the start of that year. The search checks quarterly dates and major events; narrow
@@ -874,21 +1067,21 @@ function render() {
          being invested yet. The projection still includes existing assets and any actual
          shortfall; it does not assume extra income.</p>`
       : `<p class="alert">Spending is ${eur(-sim.savings.surplusAfterMove)} a year more than income
-         ${sim.income.householdNetIncome > 0 ? `— ${pct(gapShare)} of it` : '(no current income)'}. Existing cash and investments must fund the gap.
-         ${reachable ? 'The modeled assets still support the displayed FI date.' : 'No funded FI date was found within the planning horizon.'}
+         ${sim.income.incomeAfterMove > 0 ? ` — ${pct(gapShare)} of it` : '(no current income)'}. Existing cash and investments must fund the gap.
+         ${reachable ? 'The modeled assets still support the displayed FI date.' : 'See the funding explanation above.'}
          The projection does not assume that the gap is closed.</p>`}
 
     ${infoNote('stat-number', `${sim.fi.bridging
-      ? `What the portfolio has to be worth on your last working day. It is <em>not</em> spending
-         divided by the withdrawal rate — it is allowed to run down, because the pension takes over
-         partway through.`
+      ? `The accessible balance needed when you stop working. Each month, the portfolio covers
+         the gap after counted income. The plan fails if spendable assets cannot cover a payment.
+         Protected cash stays separate. A zero spendable balance can work if later income covers all later costs.`
       : `The recurring baseline implies a ${pct1(sim.assumptions.swr)} capital floor. Mortgage,
          dependent and health costs are then walked on their dated schedules; they are not blindly
          added as lump sums. The result is a planning heuristic, not a survival guarantee.`}`)}
     ${infoNote('stat-rate', `The share of net household income left over after everything — living
       costs, Pillar III net of its refund, and any insurance premiums. It is measured against
       <strong>net</strong> pay, not gross, so it is not comparable to figures quoted elsewhere that
-      use gross. This single number moves the FI date more than the return assumption does.`)}
+      use gross. Higher spending can both reduce saving and raise the retirement target. Investment returns matter more as the balance grows. Compare one assumption at a time.`)}
 
     <h3>The plan</h3>
     <table class="mini">
@@ -897,7 +1090,7 @@ function render() {
       <tr><th>Unprotected portion of the FIRE target <span class="muted">total target minus protected cash; also funds withdrawal tax</span></th><td>${eur(Math.max(0, sim.fi.number - sim.fi.retirementCashReserve))}</td></tr>
       <tr><th>Spending the plan must cover, permanently ${infoBtn('perp-spend')}${sim.fi.spendingGrowth ? ` <span class="muted">rising ${pct1(sim.fi.spendingGrowth)}/yr in real terms</span>` : ''}</th><td>${eur(sim.fi.perpetualSpending)}/yr</td></tr>
       ${infoRow('perp-spend', `The recurring baseline after dated liabilities have ended: the
-        mortgage paid off and dependent costs ended. Health premiums remain in this baseline
+        mortgage paid off and any dated dependent costs ended. Health premiums remain in this baseline
         unless a continuing coverage route is confirmed. Dated costs remain in the cash-flow
         schedule until their entered end.
         <br><br><strong>On inflation.</strong> This is in <em>today's money</em>, like every figure
@@ -918,21 +1111,19 @@ function render() {
         do not change health eligibility. Confirm the route with Tervisekassa; co-payments and
         other medical costs are still part of your spending budget.`)}` : ''}
       ${sim.fi.countsPension ? `
-      <tr><th>Recurring pension income once it all unlocks ${infoBtn('pens-income')}</th><td>${eur(sim.fi.pensionIncomeAtUnlock)}/yr</td></tr>
-      ${infoRow('pens-income', `What the pillars pay once every one of them has started: the pots
-        using the entered official fund-pension duration${sim.fi.policy === 'all' ? ', plus the state pension' : ''}. Lump sums are capital transfers, not recurring income, and are listed separately below.
-        Pillar II generally opens five years before state pension; Pillar III follows its own
-        first-contribution and five-year holding rules. Contributions stop the day you stop working, so this already
-        reflects the shorter career the plan implies.`)}
-      <tr class="thead"><th>The bar to clear</th><td></td></tr>
+      <tr><th>Recurring pension income ${infoBtn('pens-income')}</th><td>See annual schedule</td></tr>
+      ${infoRow('pens-income', `The schedule shows actual overlap between payments.
+        One-off lump sums are shown separately. Contributions stop when work ends.`)}` : ''}
+      ${reachable ? `
+      <tr class="thead"><th>At retirement, in today’s euros</th><td></td></tr>
+      <tr><th>Projected accessible portfolio before pension transfers</th><td>${eur(sim.fi.atFiDate)}</td></tr>
       <tr><th>Needed on the day you stop ${infoBtn('stop-number')}</th><td>${eur(sim.fi.number)}</td></tr>
-      ${infoRow('stop-number', `Not spending divided by the withdrawal rate — that would be the
-        capital-floor target. This is what the portfolio has to be worth on your last working day for the
-        money to <strong>last</strong>, given that the pension takes over partway through. It is
-        smaller precisely because it is allowed to run down.
+      ${infoRow('stop-number', `The accessible balance required at retirement depends on the selected capital floor,
+        the timing of expenses and the pensions counted each year.
         <br><br>Stated in <em>today's money</em>, so it is comparable with the balances you hold
-        now.${cashNote(sim.fi.number)} You do not have to save that larger number: the portfolio is
-        growing in the same euros, which is exactly what the real return already accounts for.`)}` : ''}
+        now.${cashNote(sim.fi.number)} The projected amount uses your balances, savings and assumed returns.
+        The required amount is the smallest starting balance the model finds for that date and asset mix.
+        The difference is an estimated margin. Future returns and expenses can change it.`)}` : ''}
       <tr class="thead"><th>What you hold now</th><td></td></tr>
       <tr><th>Portfolio counted today ${infoBtn('counted')}</th><td>${eur(sim.portfolio.start)}</td></tr>
       ${infoRow('counted', `Cash, declared investment accounts and ordinary brokerage accounts${clean.excludeCrypto ? '' : ' plus crypto'} —
@@ -957,7 +1148,7 @@ function render() {
       ${infoRow('coast', `The age from which you could stop <em>adding</em> to the portfolio and
         still fund retirement at pension access. Configured earnings and pension contributions
         continue; positive savings no longer enter the accessible portfolio, but any spending
-        deficit still comes out of it. A pay cut or career break needs a separate scenario.
+        deficit still comes out of it. Configured salary breaks still apply.
         This milestone is searched in three-month steps.`)}` : ''}
       ${sim.savings.pillar3NetCost || sim.savings.lifeInsuranceCost || sim.savings.healthInsuranceCost ? `
       <tr class="thead"><th>Out of income before investing</th><td></td></tr>
@@ -966,48 +1157,43 @@ function render() {
       ${sim.savings.healthInsuranceCost ? `<tr><th>Health contracts <span class="muted">only until FI; the ${eur(sim.spending.healthAtFi)}/yr above covers everyone after that</span></th><td>−${eur(sim.savings.healthInsuranceCost)}/yr</td></tr>` : ''}` : ''}
       ${sim.house ? `
       <tr class="thead"><th>Buying the home <span class="muted">${eur(clean.household.property.purchase.price)}, in ${clean.household.property.purchase.monthsAway} months</span></th><td></td></tr>
-      <tr><th>Mortgage ${infoBtn('ltv')}</th><td>${eur(sim.house.loan)} · ${eur(sim.house.monthly)}/mo · LTV ${pct(sim.house.ltv)}</td></tr>
-      ${infoRow('ltv', `LTV is loan-to-value: what you borrow as a share of the price. The Bank of
+      ${sim.house.loan > 0 ? `<tr><th>Mortgage ${infoBtn('ltv')}</th><td>${eur(sim.house.loan)} · ${eur(sim.house.monthly)}/mo · LTV ${Number.isFinite(sim.house.ltv) ? mortgageRatio(sim.house.ltv, RATES.mortgage.maxLtv, sim.house.withinLtvLimit) : 'No positive collateral value'}</td></tr>
+      ${infoRow('ltv', `LTV is loan-to-value: what you borrow as a share of the collateral valuation. A blank valuation uses the purchase price. The Bank of
         Estonia caps it at ${pct(RATES.mortgage.maxLtv)} — ${pct(RATES.mortgage.maxLtvWithKredEx)}
         with a KredEx guarantee — so the deposit has to cover at least the rest, on top of the
         transaction costs.`)}
-      <tr><th>Affordability (stressed) ${infoBtn('dsti')}</th><td>DSTI ${pct(sim.house.dsti)} of a ${pct(RATES.mortgage.maxDsti)} limit</td></tr>
+      ${sim.house.resetMonthly == null ? '' : `<tr><th>Payment after ${clean.household.property.purchase.resetMonths} months</th><td>${eur(sim.house.resetMonthly)}/mo in completion-date euros</td></tr>`}
+      <tr><th>Affordability (stressed) ${infoBtn('dsti')}</th><td>${Number.isFinite(sim.house.dsti)
+        ? `DSTI ${mortgageRatio(sim.house.dsti, RATES.mortgage.maxDsti, sim.house.withinDstiLimit)} of a ${pct(RATES.mortgage.maxDsti)} limit`
+        : 'DSTI unavailable — no positive net income at purchase'}</td></tr>
       ${infoRow('dsti', `DSTI is debt service to income: the monthly payment as a share of net
         monthly income, including the other loans and leases entered above. The regulatory baseline is
         ${pct(RATES.mortgage.maxDsti)}, tested
-        at ${pct(RATES.mortgage.stressRate)} rather than the rate you are actually offered — so this
-        figure is deliberately worse than your real payment. Banks have a limited exception quota,
-        so this is a baseline rather than an approval promise.`)}
-      ${sim.house.fundingShortfall > 0 ? `<tr class="bad"><th>Funding shortfall at completion</th><td><strong>${eur(sim.house.fundingShortfall)}</strong></td></tr>` : ''}
-      <tr><th>Projected accessible funds at completion</th><td>${eur(sim.house.fundsAtCompletion)}</td></tr>
+        at the higher of the contract rate and ${pct(RATES.mortgage.stressRate)}. Banks have a limited exception quota,
+        so this is a baseline rather than an approval promise.`)}` : '<tr><th>Purchase method</th><td>Cash</td></tr>'}
+      ${sim.house.firstGapMonth ? `<tr class="bad"><th>Budget first runs short before purchase</th><td>Month ${sim.house.firstGapMonth}</td></tr>` : `
+      ${sim.house.fundingShortfall > 0 ? `<tr class="bad"><th>Funding shortfall at completion</th><td><strong>${fundingGap(sim.house.fundingShortfall)}</strong></td></tr>` : ''}
+      <tr><th>Projected accessible funds at completion</th><td>${eur(sim.house.fundsAtCompletion)}</td></tr>`}
       <tr><th>Cash needed on completion day ${infoBtn('complete')}</th><td><strong>${eur(sim.house.totalReserve)}</strong></td></tr>
       <tr class="breakdown"><th>Deposit</th><td>${eur(sim.house.deposit)}</td></tr>
-      <tr class="breakdown"><th>Notary, state fee, valuation, bank <span class="muted">${pct(sim.house.transactionCostRate)} of the price</span></th><td>${eur(sim.house.transactionCosts)}</td></tr>
+      <tr class="breakdown"><th>Notary, state fee, valuation, bank <span class="muted">${enteredPercent(sim.house.transactionCostRate)} of the price</span></th><td>${eur(sim.house.transactionCosts)}</td></tr>
       ${sim.house.movingCosts ? `<tr class="breakdown"><th>Moving &amp; furnishing</th><td>${eur(sim.house.movingCosts)}</td></tr>` : ''}
       <tr class="breakdown"><th>Emergency fund <span class="muted">${sim.house.emergencyFundMonths} months of spending after the move</span></th><td>${eur(sim.house.emergencyFund)}</td></tr>
-      ${infoRow('complete', `Deposit, plus ${pct(sim.house.transactionCostRate)} of the price in
+      ${infoRow('complete', `Deposit, plus ${enteredPercent(sim.house.transactionCostRate)} of the price in
         notary, state fee, valuation and bank charges, plus moving and furnishing — and on top of
         all that an emergency fund of ${sim.house.emergencyFundMonths} months' spending, because
         completing with nothing left is how a good purchase becomes a bad one.`)}` : ''}
 </table>
 
-    ${sim.portfolio.pensionAtUnlock > 1 ? `
-    ${(() => {
-      const f = sim.fi;
-      const yp = f.yearsPerpetual, yb = f.yearsBridged;
-      if (!Number.isFinite(yp) && !Number.isFinite(yb)) return '';
-      const yrs = (y) => Number.isFinite(y) ? y.toFixed(1) + ' years' : 'never';
-      const saved = Number.isFinite(yp) && Number.isFinite(yb) ? yp - yb : null;
-      return `
     ${sim.fi.resilience ? `
     <h3>How much shock this absorbs ${infoBtn('resilience')}</h3>
-    ${infoNote('resilience', `Not a forecast, and deliberately not built on historical returns —
-      no data series, no overlapping windows, no American history borrowed for a European
-      portfolio. Just arithmetic: <em>how bad an opening can this plan take before the money runs
-      out anyway?</em> Spending and the modeled state pension stay unchanged. Accessible investments
+    ${infoNote('resilience', `Each test checks spending, reserves and any selected capital floor.
+      Each historical test uses MSCI World net EUR returns adjusted for Estonian inflation,
+      then resumes the plan's returns. The reversed order is hypothetical.
+      See the <a href="guide/risks.html">risks guide</a> for assumptions. Spending and the modeled state pension stay unchanged. Accessible investments
       and Pillar II/III funds share the same shock: fund payments and future lump sums are recalculated.
       Cash retains its configured return. This assumes the same market exposure for all modeled
-      investments, not each fund's actual allocation. The first stressed year may be partial.
+      investments, not each fund's actual allocation. Each return applies for 12 months from retirement or its anniversary, up to the end of the plan.
       <br><br><strong>An estimate, not a guaranteed retirement date.</strong> The search checks
       quarterly dates and major events, then refines a funded interval. It can miss narrow
       windows; it does not prove the globally earliest date or a four-month error bound.
@@ -1016,17 +1202,21 @@ function render() {
       that date is checked again for funding. Extra work can build margin when it adds savings,
       but its benefit is not fixed. Opening losses matter, and later losses can matter too.`)}
     <table class="mini">
-      <tr><th>Years of zero investment real return it survives <span class="muted">right at the start</span></th><td><strong>${sim.fi.resilience.flatAll ? 'the whole plan' : sim.fi.resilience.flatYears}</strong></td></tr>
-      <tr><th>Years of −10% investment return it survives</th><td><strong>${sim.fi.resilience.bearAll ? 'the whole plan' : sim.fi.resilience.bearYears}</strong></td></tr>
-      <tr><th>Single investment crash on day one it recovers from</th><td><strong>${pct(sim.fi.resilience.crash)}</strong></td></tr>
+      <tr><th>Full years of zero real investment returns it survives <span class="muted">right at the start</span></th><td><strong>${sim.fi.resilience.flatAll ? 'the whole plan' : sim.fi.resilience.flatYears}</strong></td></tr>
+      <tr><th>Full years of −10% real investment returns it survives</th><td><strong>${sim.fi.resilience.bearAll ? 'the whole plan' : sim.fi.resilience.bearYears}</strong></td></tr>
+      ${sim.fi.resilience.historicalOpening == null ? '' : `
+      <tr><th>2022 then 2023 real investment returns <span class="muted">−25.8%, +14.7%</span></th><td>${sim.fi.resilience.historicalOpening ? 'Plan holds' : 'Falls short'}</td></tr>
+      <tr><th>Same returns in reverse order</th><td>${sim.fi.resilience.reversedOpening ? 'Plan holds' : 'Falls short'}</td></tr>`}
+      ${sim.fi.resilience.historicalWindows.map(w => `<tr><th>${w.start}–${w.end} real returns at retirement</th><td>${w.holds ? 'Plan holds' : 'Falls short'}</td></tr>`).join('')}
+      <tr><th>Single investment crash on day one it recovers from</th><td><strong>${Math.floor(sim.fi.resilience.crash * 1000) / 10}%${sim.fi.resilience.crashLimitReached ? ' (maximum tested)' : ''}</strong></td></tr>
       ${sim.fi.bufferYears ? `<tr><th>With additional work <span class="muted">past the estimated FI year of ${(sim.currentYear + sim.fi.yearsSolved).toFixed(0)}</span></th><td>${sim.fi.bufferYears} ${sim.fi.bufferYears === 1 ? 'year' : 'years'} · ${eur(sim.fi.atFiDate - (sim.fi.number))} above the bar</td></tr>` : ''}
     </table>
-    <p class="hint">${sim.fi.resilience.flatYears === 0 && !sim.fi.bufferYears
-      ? `<strong>No full opening year of zero real investment return passed this test.</strong>
+    <p class="hint">${!sim.fi.resilience.flatAll && sim.fi.resilience.flatYears === 0 && !sim.fi.bufferYears
+      ? `<strong>Zero real investment returns from retirement caused a shortfall within the first tested period or later in the plan.</strong>
          This does not mean every smaller shock would fail. Compare additional work, lower spending
          or different return assumptions, then review the recalculated funding and stress results.
          These are deterministic scenarios, not probabilities of success.`
-      : `The rows test different shocks: a period of reduced returns versus a one-off loss.
+      : `The rows test different shocks, a period of reduced returns versus a one-off loss.
          Their results need not improve proportionally when you change the retirement date.
          <br><br>These shocks apply to accessible investments and pension funds until withdrawal.
          Cash keeps its configured return; the modeled state pension is unchanged. The protected reserve is not
@@ -1034,22 +1224,29 @@ function render() {
          scenarios, not probabilities of success.`}</p>` : ''}
 
     ${sim.fi.haircutBuffer != null ? `
-    <h3>What the caution buys ${infoBtn('buffer')}</h3>
-    ${infoNote('buffer', `Believing a pension at less than 100% does not put money aside anywhere
-      special — it forces the <em>portfolio</em> to be bigger, and that extra is the margin. The
-      figure below replays this exact plan with the pensions paying in full, and shows what would
-      be left at ${sim.assumptions.planToAge}. It is what the caution costs if it turns out to have
-      been unnecessary, and what protects you if it was not.`)}
+    <h3>Pension confidence and the final balance ${infoBtn('buffer')}</h3>
+    ${infoNote('buffer', `Both projections use the same retirement date and starting portfolio.
+      The second counts 100% of the selected pension benefits supported by your records.
+      The difference shows how much that changes your final balance. It excludes money
+      you would have left under either projection.`)}
     <table class="mini">
-      <tr><th>Counting Pillars II &amp; III at</th><td>${pct(sim.fi.potsShare)}${sim.fi.policy === 'all' ? `, the state pension at ${pct(sim.fi.stateShare)}` : ''}</td></tr>
-      <tr><th>Left at ${sim.assumptions.planToAge} if they pay in full</th><td><strong>${eur(sim.fi.haircutBuffer)}</strong></td></tr>
+      <tr><th>Counting Pillars II &amp; III at</th><td>${enteredPercent(sim.fi.potsShare)}${sim.fi.policy === 'all' ? `, the state pension at ${enteredPercent(sim.fi.stateShare)}` : ''}</td></tr>
+      <tr><th>Final balance at your selected percentages</th><td>${eur(sim.schedule[sim.schedule.length - 1].closing)}</td></tr>
+      <tr><th>Final balance if selected pensions pay in full</th><td>${eur(sim.fi.haircutBuffer)}</td></tr>
+      <tr><th>Difference in final balance</th><td><strong>${eur(sim.fi.pensionBalanceDifference)}</strong></td></tr>
     </table>` : ''}
 
+    ${sim.portfolio.pensionAtUnlock > 1 ? `
+    ${(() => {
+      const f = sim.fi;
+      const yp = f.yearsPerpetual, yb = f.yearsBridged;
+      if (!Number.isFinite(yp) && !Number.isFinite(yb)) return '';
+      const yrs = (y) => Number.isFinite(y) ? y.toFixed(1) + ' years' : 'No funded date';
+      const saved = Number.isFinite(yp) && Number.isFinite(yb) ? yp - yb : null;
+      return `
     <h3>What the portfolio has to do ${infoBtn('two-ways')}</h3>
-    ${infoNote('two-ways', `Two answers for the <em>same</em> pension settings — this compares only
-      the job the portfolio is given, nothing else. Whether pensions count, and how much of them,
-      is a separate question set just below it; changing that moves both rows together. The
-      highlighted row is the one in force.`)}
+    ${infoNote('two-ways', `Both rows use the same pension settings and exclude extra working years.
+      The highlighted row shows your chosen rule. The headline checks any extra years separately.`)}
     <table class="mini">
       <tr class="${f.bridging ? '' : 'here'}"><th>Maintain the withdrawal-rate capital floor ${infoBtn('perpetual')}</th><td>${yrs(yp)}</td></tr>
       ${infoRow('perpetual', `A planning heuristic: the portfolio must remain above the capital
@@ -1057,121 +1254,94 @@ function render() {
         modeled horizon. It is <strong>not</strong> a guarantee of lasting forever. Actual success
         depends on return sequence, fees, taxes and future spending; use historical or stochastic
         analysis before relying on it.`)}
-      <tr class="${f.bridging ? 'here' : ''}"><th>Last until ${sim.assumptions.planToAge}, spent down to nothing ${infoBtn('bridged')}</th><td>${yrs(yb)}</td></tr>
-      ${infoRow('bridged', `The portfolio carries you from the day you stop until the pillars
-        unlock, and after that tops up whatever the pension does not cover — so it is deliberately
-        <strong>spent down</strong> rather than held intact. It has to last to age
-        ${sim.assumptions.planToAge}, not forever, which is a much smaller job even before any
-        pension is counted. Fewer years of work; but the money is drawn on from day one, so a bad
-        first decade cannot be made up.
-        ${f.potsShare < 1 || f.stateShare < 1
-          ? `<br><br>Pension income here is haircut to ${pct(f.potsShare)}${f.policy === 'all' ? ` of the pots and ${pct(f.stateShare)} of the state pension` : ''}, so the portfolio is carrying more of the load than the pillars would in full.`
-          : ''}`)}
+      <tr class="${f.bridging ? 'here' : ''}"><th>Allow drawdown until age ${sim.assumptions.planToAge} ${infoBtn('bridged')}</th><td>${yrs(yb)}</td></tr>
+      ${infoRow('bridged', `The portfolio must cover expenses left after counted income
+        until the youngest person reaches age ${sim.assumptions.planToAge}. It can finish with money left.
+        Any protected reserve stays outside ordinary spending. Early losses can make the plan fall short.`)}
     </table>
-    <p class="hint">${saved != null && saved > 0.1
-      ? `Allowing the money to run out by ${sim.assumptions.planToAge} brings the date forward by
-         <strong>${saved.toFixed(1)} years</strong>. What you give up is the margin: a portfolio
-         required to maintain the selected capital floor leaves more modeled margin, while one spent
-         to zero on schedule has no terminal reserve. Neither result predicts a real bad decade.
-         ${f.policy === 'ignore'
-           ? ' Neither row counts any pension — that is set separately below.'
-           : ` Both rows count the same pension income, ${f.potsShare < 1 || f.stateShare < 1
-               ? `haircut to ${pct(f.potsShare)}${f.policy === 'all' ? `/${pct(f.stateShare)}` : ''}` : 'in full'}.`}`
-      : `The two requirements come out at about the same date here, so the choice between them
-         costs little either way.`}</p>`;
+    <p class="hint">Before extra working years, ${saved == null
+      ? 'only one rule has a funded date within the planning period.'
+      : Math.abs(saved) <= 0.1 ? 'the two estimated dates are close.'
+      : `${saved > 0 ? 'drawdown' : 'the capital floor'} gives an estimated date <strong>${Math.abs(saved).toFixed(1)} years</strong> earlier.`}
+      Both rows use the same pension settings.</p>`;
     })()}
 
-    <h3>Pensions — ${sim.fi.countsPension ? 'what takes over' : 'not counted in the plan'} ${infoBtn('draw-age')}</h3>
-    ${infoNote('draw-age', `${sim.fi.pillarDrawAge === 'statePension'
-      ? `You have chosen to leave both pots invested until at least <strong>state pension age</strong>
-         rather than taking each at its first legal opportunity. They keep
-         compounding in the meantime, so the pot is larger when it does start and everything —
-         pots, state pension and free health cover — begins together. The price is a longer stretch
-         on the portfolio alone. Payments depend on the projected fund balance and entered duration.`
-      : `Pillar II is drawn at state pension age minus five. Pillar III is drawn at its separately
-         calculated legal date, which depends on the first contribution and holding period. Leaving either invested until state pension age grows the pot and
-         starts everything at once — set <em>Start drawing Pillars II &amp; III</em> under
-         Assumptions to compare.`}`)}
+    <h3>Pensions — ${sim.fi.countsPension ? 'projected benefits' : 'not counted in the plan'} ${infoBtn('draw-age')}</h3>
+    ${infoNote('draw-age', `The plan starts each fund at the later of retirement and the selected eligible date.
+      Pillar III uses your first contribution year and holding period. Confirm health coverage separately.
+      Estimates assume no withdrawals before FIRE. Use the remaining duration for a fund already paying out.`)}
     <table class="mini">
       ${sim.portfolio.perPerson.filter((p) => p.pensionNow > 0 || p.pensionAtUnlock > 1).map((p) => `
         <tr><th>${escapeHtml(p.name)} <span class="muted">${p.deferred
           ? `unlocks ${Math.round(p.unlockYear)} at ${p.unlockAge.toFixed(0)}, taken ${Math.round(p.drawYear)} at ${p.drawAge.toFixed(0)}`
           : `unlocks ${Math.round(p.unlockYear)}, age ${p.unlockAge.toFixed(0)}`}${!p.pensionAgeConfirmed && p.pensionAgeRange
-            ? ` — unconfirmed scenario; official state-pension age range ${p.pensionAgeRange.min.toFixed(1)}–${p.pensionAgeRange.max.toFixed(1)}` : ''}${!p.pillar3EligibilityKnown
+            ? ` — unconfirmed scenario; estimated state-pension age range ${p.pensionAgeRange.min.toFixed(1)}–${p.pensionAgeRange.max.toFixed(1)}` : ''}${!p.pillar3EligibilityKnown
             ? ' — Pillar III excluded: first-contribution year missing' : p.pillar3DrawYear != null && p.pillar3DrawYear !== p.pillar2DrawYear
               ? ` — Pillar II starts ${Math.round(p.pillar2DrawYear)}, Pillar III ${Math.round(p.pillar3DrawYear)}` : ''}</span></th>
-        <td>${eur(p.pensionNow)} today → <strong>${eur(p.pensionAtUnlock)}</strong>${sim.fi.countsPension && sim.fi.pillarPayout === 'fundPension'
-          ? ` · ${eur(p.pensionIncome)}/yr${Number.isFinite(p.incomeEndAge) ? ` until ${Math.floor(p.incomeEndYear)}` : ''}` : ''}</td></tr>`).join('')}
-      ${sim.fi.countsPots ? sim.persons.filter((p) => p.pensionIncome > 1).map((p) => `
-        <tr><th>${escapeHtml(p.name)}: what that is worth by the end ${infoBtn('erosion')} <span class="muted">payments follow the fund's returns</span></th>
-        <td><strong>${eur(p.pensionIncomeFinal / 12)}</strong>/mo <span class="muted">vs ${eur(p.pensionIncome / 12)} at the start</span></td></tr>`).join('') : ''}
+        <td>${eur(p.pensionNow)} today · ${eur(p.pensionAtUnlock)} combined at respective draw dates</td></tr>`).join('')}
+      ${sim.fi.countsPots ? sim.persons.flatMap(p => p.fundPayments.map(f => `
+        <tr><th>${escapeHtml(p.name)} · Pillar ${f.pillar} ${infoBtn('erosion')}
+          <span class="muted">${f.start.toFixed(2)}–${f.end.toFixed(2)}</span></th>
+          <td>${eur(f.pot)} at start · ${eur(f.annual)}/yr initially</td></tr>`)).join('') : ''}
       ${sim.fi.countsPots && sim.fi.pillarPayout === 'lumpSum' ? sim.fi.lumpSums.map((e) => `<tr><th>${escapeHtml(sim.persons[e.owner].name)}: ${e.kind === 'pillar2' ? 'Pillar II' : 'Pillar III'} lump sum <span class="muted">${e.date.toFixed(1)}</span></th><td>${eur(e.gross)} gross − ${eur(e.tax)} tax = ${eur(e.net)} net; <strong>${eur(e.credited)} counted</strong></td></tr>`).join('') : ''}
-      ${sim.fi.countsPots && sim.fi.pillarPayout === 'fundPension' ? `
-      <tr><th>Taken as ${infoBtn('payout')}</th><td><strong>a fund pension</strong> · 0% tax · ${payoutYearsText(sim.persons)}</td></tr>
-      ${sim.persons.some((p) => !p.pensionTermsKnown) ? `<tr class="bad"><th>Pension income excluded</th><td>Enter the Pensionikeskus duration for each person</td></tr>` : ''}
-      ${sim.fi.pillarPayout === 'fundPension' && sim.fi.countsPots && sim.persons.every((p) => p.payoutYears != null) ? (() => {
-        const last = sim.persons.reduce((a, b) => (b.pillarIncomeEndYear > a.pillarIncomeEndYear ? b : a));
-        const years = sim.assumptions.planToAge - last.pillarIncomeEndAge;
-        return `<tr><th>Portfolio carries it again <span class="muted">once ${escapeHtml(last.name)}'s pot runs dry</span></th>
-          <td>from ${Math.floor(last.pillarIncomeEndYear)} · ${years.toFixed(0)} years${sim.fi.countsState ? ', with the state pension' : ' alone'}</td></tr>`;
-      })() : ''}
-      ${infoNote('erosion', `Fund payments follow the market value of the units redeemed. Returns can increase or decrease payments; there is no guaranteed income floor.`)}
+      ${sim.fi.countsPots && missingTermsText(sim.persons) ? `<tr class="bad"><th>Missing fund duration</th><td>Payments excluded for ${missingTermsText(sim.persons)}</td></tr>` : ''}
+      ${sim.fi.countsPots && sim.persons.some(p => p.fundPayments.length) ? `
+      <tr><th>Taken as ${infoBtn('payout')}</th><td><strong>a fund pension</strong> · assumes qualifying tax-free payments · ${payoutYearsText(sim.persons)}</td></tr>
+      ${(() => {
+        const last = sim.fi.pillarIncomeEndsYear;
+        const years = (sim.schedule[sim.schedule.length - 1]?.year ?? 0) + 1 - last;
+        if (!Number.isFinite(last) || years <= 0) return '';
+        return `<tr><th>Portfolio carries it again after fund payments end</th>
+          <td>from ${last.toFixed(2)} · ${years.toFixed(1)} years</td></tr>`;
+      })()}
+      ${infoRow('erosion', `Fund payments follow the market value of the units redeemed. Returns can increase or decrease payments; there is no guaranteed income floor.`)}
       ${infoRow('payout', `A <em>fondipension</em> is paid out of your own pension fund with no insurer involved,
            and is taxed at <strong>0%</strong> so long as it is paced over the statutory recommended
-           duration — remaining life expectancy at the age you start. The entered official
-           ${sim.persons.length > 1 ? 'results are' : 'result is'} ${payoutYearsText(sim.persons)}. Paced faster it is taxed at
-           ${pct(RATES.pillar2.payout.lumpSum)}. Statistics Estonia publishes that figure by age
-           <em>and sex</em>, and the gap is wide: at ${RATES.pillar2.payoutYearsAtAge} it is about
-           16 years for men and 21 for women. Pensionikeskus's calculator gives the figure that
-           actually applies; the simulator no longer invents it.
-           <br><br>Its weakness is the thing the row above prices: it <strong>stops</strong>. From
-           age ${sim.fi.pillarIncomeEndsAge.toFixed(0)} the pots pay nothing and the portfolio has
-           to carry the household again for the last
-           ${(sim.assumptions.planToAge - sim.fi.pillarIncomeEndsAge).toFixed(0)} years. Its
-           strength is that it depends on nobody: no insurance contract, no company that might stop
-           selling one.
+           duration — remaining life expectancy at the age you start. The plan uses ${payoutYearsText(sim.persons)}. Paced faster it is taxed at
+           ${pct(RATES.pillar2.payout.lumpSum)}. Check the recommended duration for each fund at its actual start age with Pensionikeskus. The schedule shows how the portfolio covers expenses after fund payments end.
         <br><br>This applies to Pillars II and III. The state pension is different: it <em>is</em> taxable,
         so it is shown net of income tax after the larger
         ${eur(12 * RATES.basicExemptionPensionAge)} pension-age exemption.`)}` : ''}
       ${sim.fi.policy === 'all' ? sim.persons.map((p) => `
         <tr><th>${escapeHtml(p.name)}: state pension <span class="muted">from ${Math.round(p.statePensionYear)}, ${p.yearsWorkedAtFi == null ? 'service years not supplied — income excluded' : `after ${p.yearsWorkedAtFi.toFixed(0)} Estonian service years`}, net of tax${p.statePensionEarlyYears ? `, drawn ${p.statePensionEarlyYears} ${p.statePensionEarlyYears === 1 ? 'year' : 'years'} early using the 2026 average forecast reduction of ${pct(-p.statePensionAdjustment)} for life` : ''}</span></th>
-        <td><strong>${eur(p.statePensionIncome / 12)}</strong>/mo${p.statePensionIfWorkedOn - p.statePensionIncome > 12
-          ? ` <span class="muted">vs ${eur(p.statePensionIfWorkedOn / 12)} working to ${p.pension.statePensionAge.toFixed(0)}</span>` : ''}</td></tr>`).join('') : ''}
+        <td><strong>${eur(p.statePensionIncome / 12)}</strong>/mo${p.ageAtFi < p.pension.statePensionAge && p.statePensionIfWorkedOn - p.statePensionIncome > 12
+          ? ` <span class="muted">vs ${eur(p.statePensionIfWorkedOn / 12)} if working and starting payments at standard pension age</span>` : ''}</td></tr>`).join('') : ''}
     </table>
-    <p class="hint">${sim.fi.countsPension
-      ? `Individual by law and locked until each person's own unlock date, and projected at the same
-         real return as the rest of the plan — including Pillar II contributions, yours plus the
-         state's ${pct(RATES.pillar2.stateRate)}, until the day work stops. How the pots are taken
-         is set under Assumptions and explained above.`
-      : `Individual by law and locked until each person's own unlock date, so none of
-         it counts toward the target above. Projected at the same real return, including Pillar II
-         contributions (yours plus the state's ${pct(RATES.pillar2.stateRate)}) until FI.`}</p>` : ''}
+    <p class="hint">Pension balances grow at your selected real investment return.
+      Each fund has its own qualifying date. Check tax conditions before taking money early.</p>` : ''}
 
+    ${coupleOverview(sim)}
     ${sim.fi.ownershipAtFi.length > 1 && reachable ? `
     <h3>Who owns what at FI ${infoBtn('ownership')}</h3>
-    ${infoNote('ownership', `One household, one FI date — but the money has owners. This splits the
-      portfolio by the share set above, which governs <em>future</em> savings only: existing
-      balances stay with whoever holds them. It matters for anything decided per person rather than
-      per household, and it is deliberately not a separation model.`)}
+    ${infoNote('ownership', `Both people stop working on the same date. Each balance includes
+      existing assets and that person's share of future savings, with withdrawals and growth
+      applied to their own accounts.`)}
     <table class="mini">
-      ${sim.fi.ownershipAtFi.map((o) => `<tr><th>${escapeHtml(o.name)} <span class="muted">age ${o.ageAtFi.toFixed(0)}</span></th><td>${pct(o.share)} of new savings${o.portfolio == null ? '' : ` → ${eur(o.portfolio)}`}</td></tr>`).join('')}
+      ${sim.fi.ownershipAtFi.map((o, i) => {
+        const owner = clean.household.fixedSavingFor;
+        const rule = owner == null ? `${allocationPercent(o.share)}% of new savings`
+          : owner === i ? `Up to ${eur(clean.household.fixedSavingMonthly)}/month` : 'Remaining savings';
+        return `<tr><th>${escapeHtml(o.name)} <span class="muted">age ${o.ageAtFi.toFixed(0)}</span></th><td>${rule} → ${eur(o.portfolio)}</td></tr>`;
+      }).join('')}
     </table>
-    <p class="hint">The split governs <em>future savings</em>. Existing assets stay with whoever
-      holds them and keep compounding there, so the balances will not match the slider unless the
-      starting amounts already do — move them between the two people above if you want that.</p>` : ''}
+    <p class="hint">Only new savings are split. Existing assets stay with their owners.</p>` : ''}
   `;
 
   // Echo the computed payment next to the inputs so it can be checked against
   // a bank quote without scrolling to the results.
   const echo = $('mortgageEcho');
-  if (sim.house) {
+  if (sim.house?.loan > 0) {
     const p = clean.household.property.purchase;
+    const reset = sim.house.resetMonthly != null
+      ? `After ${p.resetMonths} payments the rate changes to ${pct1(p.resetRate)} and the payment becomes ${eur(sim.house.resetMonthly)}/month in completion-date euros. `
+      : p.resetRate != null || p.resetMonths != null
+        ? 'Rate change ignored. Enter a rate and a positive month before the loan ends. ' : '';
     echo.hidden = false;
     echo.innerHTML =
       `Repayment works out at <strong>${eur(sim.house.monthly)}/month</strong> ` +
       `on ${eur(sim.house.loan)} over ${p.termYears} years at ${pct1(p.rate)} — ` +
-      `${eur(sim.house.stressedMonthly)} at the ${pct(RATES.mortgage.stressRate)} stress rate. ` +
-      `Assumes a standard annuity schedule, and excludes home insurance, which Estonian ` +
+      `${eur(sim.house.stressedMonthly)} at the ${pct1(Math.max(p.rate, RATES.mortgage.stressRate))} stress rate. ` +
+      reset + `Assumes a standard annuity schedule, and excludes home insurance, which Estonian ` +
       `lenders require.`;
   } else {
     echo.hidden = true;
@@ -1205,6 +1375,7 @@ function commit() {
   save(); render();
 }
 function commitSoon() {
+  clearShare();
   clearTimeout(settling);
   settling = setTimeout(commit, SETTLE_MS);
 }
@@ -1213,14 +1384,14 @@ document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'hidden' && settling) commit();
 });
 
-function onChange() { formToState(); commitSoon(); }
+function onChange(id) { formToState(id); commitSoon(); }
 
 document.addEventListener('input', (e) => {
   const el = e.target;
   if (el.dataset.i !== undefined && el.dataset.k) {
     const p = state.persons[+el.dataset.i];
     const raw = el.type === 'checkbox' ? el.checked
-      : el.type === 'number' ? (el.value === '' ? null : +el.value)
+      : el.type === 'number' ? (el.value === '' ? null : +el.value / (el.hasAttribute('data-percent') ? 100 : 1))
       : el.value;
     setDeep(p, el.dataset.k, raw);
     if (el.dataset.k === 'name') updatePersonLabels();
@@ -1228,16 +1399,30 @@ document.addEventListener('input', (e) => {
     commitSoon();
     return;
   }
-  if (el.id === 'alloc') {
-    const s = +el.value / 100;
-    state.persons[0].allocationShare = s;
-    state.persons[1].allocationShare = 1 - s;
-    $('allocOut').textContent =
-      `${el.value}% ${state.persons[0].name} / ${100 - +el.value}% ${state.persons[1].name}`;
+  if (el.id === 'allocMode' || el.id === 'allocAmount') {
+    const h = state.household;
+    if ($('allocMode').value === 'percent') {
+      delete h.fixedSavingFor;
+      delete h.fixedSavingMonthly;
+    } else {
+      h.fixedSavingFor = +$('allocMode').value;
+      h.fixedSavingMonthly = Math.max(0, +$('allocAmount').value || 0);
+    }
+    if (el.id === 'allocMode') updatePersonLabels();
     commitSoon();
     return;
   }
-  onChange();
+  if (el.id === 'alloc') {
+    // Keep imported precision until the user moves the slider.
+    el.value = Number(el.value).toFixed(1);
+    const s = +el.value / 100;
+    state.persons[0].allocationShare = s;
+    state.persons[1].allocationShare = 1 - s;
+    showAllocation();
+    commitSoon();
+    return;
+  }
+  onChange(el.id);
 });
 
 document.addEventListener('change', async (e) => {
@@ -1254,7 +1439,9 @@ document.addEventListener('change', async (e) => {
         throw new Error(`the file is ${(file.size / 1e6).toFixed(1)} MB, and a saved plan ` +
           `is never more than ${MAX_IMPORT_BYTES / 1e6} MB. Nothing was changed.`);
       }
-      const parsed = sanitise(JSON.parse(await file.text()));
+      const before = canonicalPlan(state);
+      const parsed = readPlan(JSON.parse(await file.text()));
+      if (before !== canonicalPlan(state)) throw new Error('the plan changed during import. Try again.');
       if (!parsed) throw new Error('not a simulator file');
       replacePlan(parsed, `Loaded ${file.name} — ${parsed.persons.length} ` +
         `${parsed.persons.length === 1 ? 'person' : 'people'}.`);
@@ -1295,6 +1482,7 @@ bindExplain(() => render());
 document.addEventListener('click', (e) => {
   // Any button works on the plan as typed, so nothing is left waiting.
   if (settling && e.target.closest('button')) commit();
+  if (e.target.disabled) return;
   if (e.target.id === 'import') $('importFile').click();
   if (e.target.id === 'addPerson') {
     // The model, the allocation slider and the ownership table are all built
@@ -1311,7 +1499,14 @@ document.addEventListener('click', (e) => {
     if (name == null || !confirm(`Remove ${name} and every figure entered for them?`)) return;
     const kept = keepPrevious();
     state.persons.splice(i, 1);
+    $('hEquity').value = '';
+    if (state.household.property?.purchase) {
+      delete state.household.property.purchase.equityShare;
+      state.household.property.purchase.paidBy = 'proportional';
+    }
     state.persons[0].allocationShare = 1;
+    delete state.household.fixedSavingFor;
+    delete state.household.fixedSavingMonthly;
     save(); renderPeople(); render();
     flash(`Removed ${name}.`, true, kept ? undoReplace : null);
   }
@@ -1324,20 +1519,38 @@ document.addEventListener('click', (e) => {
     if (!confirm('Replace what is here with a fictional example household? Pension balances, service, units and withdrawal duration are illustrative, not official records. Replace them with your own figures before using the plan.')) return;
     replacePlan(exampleState(), 'Loaded an example household — edit any field to make it yours.');
   }
-  if (e.target.id === 'shareClose') $('shareBox').hidden = true;
+  if (e.target.id === 'erasePlan' && confirm('Delete this browser’s plan and Undo copy? Exported files and shared links will still exist.')) {
+    clearTimeout(settling);
+    settling = 0;
+    previousPlan = null;
+    state = blankState();
+    clearShare();
+    stateToForm();
+    render();
+    try {
+      localStorage.removeItem(STORAGE_KEY);
+      localStorage.removeItem(BACKUP_KEY);
+      storedSnapshot = null;
+      storagePaused = false;
+      $('storageWarning').hidden = true;
+      flash('Deleted the saved plan and Undo copy.');
+    } catch { flash('Could not delete browser storage. Clear site data in your browser.', false); }
+  }
+  if (e.target.id === 'shareClose') clearShare();
   if (e.target.id === 'share') {
+    const snapshot = JSON.parse(canonicalPlan(state));
     const url = location.origin === 'null'
-      ? location.href.split('#')[0] + '#' + HASH_KEY + encodeState(state)
-      : location.origin + location.pathname + '#' + HASH_KEY + encodeState(state);
+      ? location.href.split('#')[0] + '#' + HASH_KEY + encodeState(snapshot)
+      : location.origin + location.pathname + '#' + HASH_KEY + encodeState(snapshot);
     $('shareBox').hidden = false;
     $('shareUrl').value = url;
     $('shareUrl').select();
     navigator.clipboard?.writeText(url).then(
-      () => flash('Link copied — it carries your figures, so share it carefully.'),
-      () => flash('Link ready below — select and copy it.'));
+      () => $('shareUrl').value === url && flash('Link copied — it carries your figures, so share it carefully.'),
+      () => $('shareUrl').value === url && flash('Link ready below — select and copy it.'));
   }
   if (e.target.id === 'export') {
-    const blob = new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' });
+    const blob = new Blob([JSON.stringify(JSON.parse(canonicalPlan(state)), null, 2)], { type: 'application/json' });
     const a = document.createElement('a');
     const href = URL.createObjectURL(blob);
     a.href = href;

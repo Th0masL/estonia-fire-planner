@@ -28,6 +28,24 @@ At a 4% SWR that's **25× annual spending**. At 3.5% it's **28.6×**. At 3.25% i
 SWR is short for “safe withdrawal rate”, the conventional research term. Here
 it is a planning assumption, not a promise that withdrawals will be safe.
 
+## Reading your result
+
+**Projected** means how much accessible money the model expects you to have
+when you stop working. **Required** means how much the model estimates you
+need on that date, given your asset mix and spending plan. Both use today's
+purchasing power. A difference of €20,000 is a projected margin, not a guarantee.
+
+The simulator checks each month's bills against available money. Protected
+emergency cash cannot pay ordinary expenses. If a withdrawal falls short,
+a pension starting later cannot rescue that date. A zero spendable balance
+can still work in drawdown mode if other income covers every remaining bill.
+The capital floor mode also checks the minimum balance at retirement and
+each year-end.
+
+If extra working years push retirement beyond the plan or leave the later
+date unfunded, check the result with those years set to zero. A career break
+or spending more than you earn can make waiting less helpful than expected.
+
 ## How spending and income affect the target
 
 A permanent spending reduction can both lower the baseline target and increase

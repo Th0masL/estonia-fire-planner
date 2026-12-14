@@ -50,10 +50,11 @@ near(r.schedule[0].accounts[1].allowanceNominal, 267000);
 const bucket = (over = {}) => ({ cash: 0, invested: 100000, ia: 100000,
   allowanceNominal: 100000, inflation: 0, elapsed: 0, taxPaid: 0,
   destination: 'investmentAccount', brokerageReturn: 0, ...over });
-// Annual-end deposits and deficits use the event's price level, not year zero.
+// Month-end deposits and deficits use the event's price level, not year zero.
 let b = accumulationStep([bucket({ invested: 0, ia: 0, allowanceNominal: 0, inflation: .1 })],
   10000, 2, 0, 0, [1])[0];
-near(b.ia, 20000); near(b.allowanceNominal, 11000 + 12100);
+near(b.ia, 20000); near(b.allowanceNominal, Array.from({ length: 24 }, (_, i) =>
+  10000 / 12 * 1.1 ** ((i + 1) / 12)).reduce((a, b) => a + b));
 b = accumulationStep([bucket({ invested: 0, ia: 0, allowanceNominal: 0,
   destination: 'brokerage' })], 10000, 2, 0, 0, [1])[0];
 near(b.invested, 20000); near(b.ia, 0); near(b.allowanceNominal, 0);

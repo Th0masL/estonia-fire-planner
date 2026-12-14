@@ -86,11 +86,10 @@ for choosing event dates; this adapter does not choose annual/monthly timing.
 3. `realReturn` means after fees/inflation, before investment-account withdrawal
    tax, and also applies to pension funds. `brokerageRealReturn` is separately
    entered after expected tax drag. No old return is mathematically converted.
-4. Each bucket carries elapsed time. Working deposits/deficits are annual-end
+4. Each bucket carries elapsed time. Working deposits/deficits are month-end
    events (with fractional final periods); retirement spending is at period start,
    split at pension receipts. Nominal allowance uses each event's price level.
-   Partial-period positive savings retain the existing annuity growth convention;
-   allowance increases only by the actual principal contribution.
+   Only principal increases the allowance, including prorated deposits.
 5. Household spending uses external cash above the protected reserve first.
    Remaining net needs are divided among owners proportional to net-liquidatable
    invested assets. Within each owner, ordinary investments precede investment
@@ -126,7 +125,7 @@ idle wrapper cash is not supported. Asset eligibility, already-taxed receipts,
 personal exemptions/credits, foreign withholding, residency changes and actual
 tax-payment dates are not inferred. The immediate external reserve convention is
 conservative timing, not a filing/payment forecast. Ordinary brokerage/crypto
-remain approximations. Annualized spending is not a monthly liquidity forecast.
+remain approximations. Monthly spending does not model exact bill or settlement dates.
 Future tax law is unknown; the model holds the entered rule set constant.
 
 Rate reference: [EMTA tax rates](https://www.emta.ee/en/private-client/taxes-and-payment/declaration-income/tax-rates),

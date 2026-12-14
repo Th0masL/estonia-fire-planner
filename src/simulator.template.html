@@ -32,7 +32,8 @@
     <p class="lede">Financial independence maths for Estonian tax residents — the investment
       account, the pension pillars, and the health insurance gap that most calculators miss.</p>
     <p class="privacy">🔒 Everything stays in your browser. No account, no upload, no server.
-      Your figures are saved to this device only, and you can export them as a file.</p>
+      Your figures are saved to this device only, and you can export them as a file. Clear keeps an Undo copy. Delete saved data removes both local copies.</p>
+    <p id="storageWarning" role="alert" hidden>Browser storage unavailable. Export your plan before leaving.</p>
   </div>
 </header>
 
@@ -51,6 +52,7 @@
         <div class="io-secondary">
           <button id="example" class="btn btn-quiet" type="button">Example</button>
           <button id="reset" class="btn btn-quiet" type="button">Clear</button>
+          <button id="erasePlan" class="btn btn-quiet" type="button">Delete saved data</button>
         </div>
       </div>
     </div>
@@ -61,12 +63,23 @@
       <button id="addPerson" class="btn btn-quiet">+ Add a second person</button>
       <div id="allocWrap" hidden>
         <p class="sub">Ownership of future savings</p>
-        <label class="alloc">Split of new savings
-          <input type="range" id="alloc" min="0" max="100" step="5">
+        <label>How to split new savings
+          <select id="allocMode"></select>
+        </label>
+        <label id="allocFixed" hidden>Monthly investment target <span class="u">€ in today's money</span>
+          <input type="number" id="allocAmount" min="0" step="0.01" aria-describedby="allocHelp">
+        </label>
+        <p class="hint" id="allocHelp" hidden>The selected person invests up to this amount each month.
+          The other person invests the rest. If savings fall short, only the available surplus is invested.</p>
+        <label class="alloc" id="allocPercent">Split of new savings
+          <input type="range" id="alloc" min="0" max="100" step="any">
           <output id="allocOut"></output>
         </label>
-        <p class="hint">All income is pooled and all spending is shared — this decides who
-          <em>owns</em> future savings. Existing assets stay where you entered them.</p>
+        <p class="hint" id="allocPreview" role="status"></p>
+        <p class="alert alert-soft" id="allocWarning" role="status" hidden></p>
+        <p class="hint">Both people can invest even if only one earns a salary. Enter shared expenses
+          once. Leave transfers between partners out of income and expenses. Existing assets stay
+          with their owners.</p>
       </div>
     </fieldset>
 
@@ -127,20 +140,28 @@
         the portfolio at purchase, alongside about 2% of the price in notary, state and bank fees.
         <strong>Months away</strong> decides how much longer the money keeps compounding before it
         is spent. The price and deposit stay in today's purchasing power until completion.
-        After completion, the fixed mortgage payment loses purchasing power with inflation;
-        interest-rate changes are not simulated.</p>
+        After completion, inflation reduces the real cost of fixed payments.
+        An optional rate change recalculates payments on the outstanding loan for the remaining term.</p>
       <div id="houseFields" class="grid" hidden>
         <label>Price <span class="u">€</span><input type="number" id="hPrice" min="0" step="5000"></label>
         <label>Deposit <span class="u">€</span><input type="number" id="hDeposit" min="0" step="5000"></label>
         <label>Term <span class="u">years</span><input type="number" id="hTerm" step="1"></label>
         <label>Interest rate <span class="u">%</span><input type="number" id="hRate" step="0.1"></label>
+        <label>Change rate after <span class="u">months of payments</span><input type="number" id="hResetMonths" step="1" placeholder="Optional"></label>
+        <label>New interest rate <span class="u">%</span><input type="number" id="hResetRate" step="0.01" placeholder="Optional"></label>
         <label>Running costs <span class="u">€/mo</span><input type="number" id="hRunning" min="0" step="50"></label>
         <label>Moving &amp; furnishing <span class="u">€ one-off</span><input type="number" id="hMoving" min="0" step="1000"></label>
         <label>Months away <input type="number" id="hMonths" step="1"></label>
         <label>Collateral valuation <span class="u">€; defaults to price</span><input type="number" id="hCollateral" min="0" step="5000"></label>
         <label>Other loan &amp; lease payments <span class="u">€/mo</span><input type="number" id="hOtherDebt" min="0" step="50"></label>
-        <label id="paidByWrap" hidden>Deposit paid from
-          <select id="hPaidBy"></select></label>
+        <label>Other debt remaining <span class="u">months from today</span><input type="number" id="hDebtMonths" step="1" placeholder="Ongoing"></label>
+        <p class="hint">Other payments reduce savings and continue after FIRE until their end date. Leave the duration blank or zero for ongoing payments. Remove any duplicate amount from spending.</p>
+        <label id="equityWrap" hidden><span id="equityName">Home equity share</span>
+          <input type="number" id="hEquity" min="0" max="100" step="0.1" placeholder="Leave home out">
+        </label>
+        <label id="paidByWrap" hidden>Deposit and upfront costs paid from
+          <select id="hPaidBy"></select>
+          <span class="u">Choosing “Both” splits costs by accessible balances after withdrawal tax. A named payer uses their funds first, then the partner covers any gap.</span></label>
       </div>
       <p id="mortgageEcho" class="hint" hidden></p>
     </fieldset>
@@ -196,12 +217,10 @@
         optimism.</p>
       <p class="explain-body" data-info-body="growth" hidden>Whether the same life gets more expensive <em>faster</em> than inflation.
         Zero - the usual FIRE assumption - says today's spending stays constant in real terms
-        through the modeled horizon, and is probably a little optimistic: care and health costs outrun the general
-        index, and lifestyles drift. 0.5-1% is a reasonable stress test. It compounds hard over a
-        long retirement, and if it ever reaches the withdrawal rate no finite pot survives it,
-        which the tool will say rather than returning a large number. This setting does not
-        increase contractual mortgage payments. Their real cost declines with inflation after
-        completion. Interest-rate repricing is not modeled.</p>
+        through the modeled horizon. Try 0.5–1% to see how rising expenses affect the plan.
+        Growth applies to living expenses and health cover. Rental income stays constant in
+        today's money. Fixed mortgage payments lose purchasing power with inflation.
+        The capital-floor calculation needs growth below the withdrawal rate.</p>
       <p class="explain-body" data-info-body="horizon" hidden>How long the money has to last. In a two-person household it is the
         <em>younger</em> person who has to reach it, so the older one will be past it - the money
         has to outlive whoever lives longest. It only bites when the pension is counted: a plan
@@ -222,7 +241,7 @@
         <label>The money must
           <select id="aPortfolioEnd">
             <option value="perpetual">Maintain an SWR capital floor — heuristic, not guaranteed</option>
-            <option value="drawdown">Last until the planning age — spent down to nothing</option>
+            <option value="drawdown">Last until the planning age — allow drawdown</option>
           </select></label>
       </div>
 
@@ -236,8 +255,8 @@
           </select></label>
         <label id="drawAgeWrap">Start drawing Pillars II &amp; III
           <select id="aPillarDrawAge">
-            <option value="unlock">As soon as they unlock — state pension age −5</option>
-            <option value="statePension">At state pension age, with the rest</option>
+            <option value="unlock">At FIRE or qualifying access, whichever comes later</option>
+            <option value="statePension">Wait until at least the planned state pension date</option>
           </select></label>
         <label id="potsShareWrap">Believe Pillars II &amp; III at <span class="u">%</span>
           <input type="number" id="aPotsShare" step="5"></label>
@@ -254,7 +273,7 @@
           <input type="number" id="aLumpInvestedShare" step="5"></label>
       </div>
       <p class="alert alert-soft" id="pensionEffectHint"></p>
-      <p class="hint">Insurer annuities are not modeled; old quotes are ignored. Fund withdrawals require an official duration.
+      <p class="hint">Insurer annuities are not modeled; old quotes are ignored. Enter an official duration for each fund you count. The Pillar III override works even when the shared duration is blank.
         Lump sums are taken at the later of FIRE and each pillar's selected qualifying draw date.
         Standard Estonian-resident 10% withholding is assumed; early exits, special exemptions,
         non-resident treaties and tax-return refunds are not modeled. Unknown Pillar III eligibility remains excluded.
@@ -264,37 +283,14 @@
         <strong>Contributions stop on the day you stop working</strong>, so retiring earlier buys a
         smaller pension; that is priced in. <button type="button" class="explain" data-info="policy" aria-expanded="false" aria-label="What this means">i</button> More on the three settings, on when and how
         the pots are taken, and <button type="button" class="explain" data-info="believe" aria-expanded="false" aria-label="What this means">i</button> on counting only part of them.</p>
-      <p class="explain-body" data-info-body="believe" hidden><strong>On the state pension
-        specifically.</strong> Sotsiaalkindlustusamet's own calculator returns roughly 70–80% of our
-        Pillar I figure for someone retiring in the 2050s. Every mechanism agrees — its Pillar II
-        reduction matches ours to three decimals — but its absolute level is lower, and that tool is
-        deliberately conservative: its Pillar II projection assumes <em>no investment growth at
-        all</em>, which its own page states. Treat it as a floor rather than a rival forecast.
-        Believing the state pension at <strong>70–80%</strong> is a defensible way to sit between
-        the two, and checking your own case there is better than either number.<br><br><strong>Note what the first option
-        also changes.</strong> Pension counting and the portfolio-end choice are independent.
-        The capital-floor option preserves the selected SWR floor through the modeled horizon;
-        drawdown permits the balance to reach zero at the planning age. Neither is a guarantee.<br><br>Counting a pension at
-        less than 100%
-        is how you build a margin against it disappointing — and the margin lives in the portfolio,
-        because a smaller assumed pension forces a bigger pot. If the pension then arrives in full,
-        the surplus is yours; if it does not, the plan still works. That is the whole trade, and it
-        is bought with working years.<br><br>The two are separate because they fail differently.
-        <strong>Pillars II and III</strong> are a balance you own: what is uncertain is its future
-        value — returns, fees and withdrawal duration.
-        <strong>Pillar I</strong> is a promise, and what is uncertain is whether it is kept on
-        today's terms. A common shape is to believe your own pots in full and haircut the state
-        pension; American planners routinely count 70–75% of Social Security for the same
-        reason.</p>
-      <p class="explain-body" data-info-body="policy" hidden><strong>Pillars II and III are your own money</strong>, in an account in your
-        name, in funds you chose, and since 2021 the whole balance can be withdrawn early at 22%.
-        <strong>Pillar I is a promise</strong>, funded by whoever is working at the time and indexed
-        80% to social tax receipts - a government can change it without touching anyone's balance,
-        which is why it is off by default. Turn it on to see what it would add, not to depend on
-        it.<br><br><strong>Start drawing</strong> decides whether the pots are taken at the first
-        legal opportunity (state pension age -5) or left invested until the state pension arrives.
-        Deferring compounds the pot for five more years and starts everything together, at the cost
-        of a longer stretch on the portfolio alone.<br><br><strong>Fund-based withdrawals</strong> keep the remaining balance invested, need no insurer, and stop after the entered official duration. The portfolio must then cover any remaining expenses.</p>
+      <p class="explain-body" data-info-body="believe" hidden>Enter the share of each projected pension you want to rely on.
+        A lower percentage may increase what you need in accessible savings. Check your
+        state pension record with SKA. Fund balances depend on returns and fees.</p>
+      <p class="explain-body" data-info-body="policy" hidden>Both options use your chosen
+        retirement horizon. The capital floor applies from FIRE. The model discounts eligible
+        future state income at your withdrawal rate. Temporary pensions help pay expenses
+        during their payment years. Early taxable exits are outside the model.
+        <strong>Fund-based withdrawals</strong> keep the remaining balance invested, need no insurer, and stop after the entered official duration. The portfolio must then cover any remaining expenses.</p>
     </fieldset>
   </section>
 

@@ -15,6 +15,36 @@ with €100 and withdraw €10 at each year-end: returns of −20% then +25% lea
 does not imply the same outcome with withdrawals. This two-year example is not
 a retirement success-rate estimate.
 
+The simulator also tests two opening years using [MSCI World net EUR returns](https://www.msci.com/documents/10199/255599/msci-world-index-eur-net.pdf)
+of −12.78% and +19.60% in 2022 and 2023. Divide each year's growth factor by
+[Estonia's December HICP growth factor](https://ec.europa.eu/eurostat/documents/2995521/18343103/2-17012024-AP-EN.pdf/9d885442-f323-cdde-e149-17ed99a63a6f#page=2)
+(17.5% and 4.3% inflation). That gives about −25.8% and +14.7% in real terms.
+
+The simulator also tries each three-year sequence starting in 2018, 2019,
+2020 or 2021, plus the full 2018–2023 period. A test appears only when the
+plan covers the full test period after retirement. These windows overlap and cover a short
+part of market history. Counting passes would give a misleading success rate.
+
+| Calendar year | MSCI World net EUR | Estonia December HICP, year on year |
+|---|---:|---:|
+| 2018 | −4.11% | 3.3% |
+| 2019 | +30.02% | 1.8% |
+| 2020 | +6.33% | −0.9% |
+| 2021 | +31.07% | 12.0% |
+
+The additional index returns come from the same MSCI table. Eurostat reports
+the inflation figures for [2018 and 2019](https://ec.europa.eu/eurostat/documents/2995521/10159211/2-17012020-AP-EN.pdf/12e497ea-cfce-c8ae-acf5-2b97b5076ba0/#page=2)
+and [2020 and 2021](https://ec.europa.eu/eurostat/documents/2995521/14176359/2-20012022-AP-EN.pdf/ce642dc8-1f96-fb6e-a7fc-a667762c5d37?t=1642606418726#page=2).
+
+The two-year comparison reverses the 2022 and 2023 returns to isolate timing. It uses the simulator's
+start-of-month withdrawals. Each return applies for 12 months from retirement
+or its anniversary. For example, an October retirement uses the first return
+through the following September. Your chosen returns resume afterwards. Both runs apply the same real market path to
+investments and pension funds. Cash returns and the plan's inflation setting
+for nominal tax allowances and mortgages stay unchanged. Fees and personal
+tax drag within the index are not tailored to your account. This is a stress
+scenario, not a reconstruction of your portfolio or a probability of success.
+
 Consider spending flexibility, asset allocation, accessible reserves and realistic
 fallback income together. None guarantees that a plan survives; cash can run out,
 work may be unavailable and essential spending may not be reducible. A projection

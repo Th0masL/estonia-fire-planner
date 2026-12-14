@@ -11,14 +11,21 @@
 // configurable share - that share decides who *owns* the resulting portfolio,
 // not who needs what. What would happen on separation is out of scope.
 
-import { RATES, DEFAULTS } from './rates.js';
+import { RATES, DEFAULTS, validFundYears } from './rates.js';
 import { withdrawRealInvestmentAccount, investmentAccountPriceLevel } from './investment-account-tax.js';
 
+// Ignore arithmetic noise in euro comparisons, well below a one-cent gap.
+export const MONEY_EPSILON = 1e-6;
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
-// Savings are paid in at the end of each year. A part-year is paid in at the end
-// of that part, so it earns nothing yet and is worth exactly what went in; the
-// closed form would value it below principal. Continuous at n = 1.
-const annuityFactor = (r, n) => (r === 0 || n <= 1 ? n : ((1 + r) ** n - 1) / r);
+// Monthly deposits at period end, with any final fractional month paid at stop.
+const annuityFactor = (r, n) => {
+  if (!r) return n;
+  const months = Math.floor(n * 12);
+  const fraction = n - months / 12;
+  const monthly = Math.expm1(Math.log1p(r) / 12);
+  return Math.expm1(Math.log1p(r) * months / 12) / (12 * monthly) *
+    (1 + r) ** fraction + fraction;
+};
 const overlapYears = (from, to, activeFrom = -Infinity, activeTo = Infinity) =>
   Math.max(0, Math.min(to, activeTo) - Math.max(from, activeFrom));
 
@@ -46,10 +53,26 @@ export function firstFundedDate(ok, horizon, events = []) {
 
 // Relative to the base projection, apply the retirement-opening crash and the
 // same stressed return periods to pension units still exposed at valuationDate.
+// MSCI World net EUR divided by Estonia's December-to-December HICP.
+ // Sources and limitations in the risks guide.
+export const openingReturns = [0.8722 / 1.175 - 1, 1.196 / 1.043 - 1];
+
+// Calendar-year MSCI World net EUR divided by Estonia's December HICP
+// growth factor. See docs/guide/risks.md for the source tables.
+export const historicalReturns = [0.9589 / 1.033 - 1, 1.3002 / 1.018 - 1,
+  1.0633 / .991 - 1, 1.3107 / 1.12 - 1, ...openingReturns];
+
 export function pensionStressFactor(fiYear, valuationDate, normalReturn, stress = null) {
   if (!stress || valuationDate < fiYear) return 1;
+  if (stress.path) {
+    return stress.path.reduce((factor, rate, i) => {
+      const start = fiYear + i;
+      const years = overlapYears(fiYear, valuationDate, start, start + 1);
+      return factor * ((1 + rate) / (1 + normalReturn)) ** years;
+    }, 1 - stress.crash);
+  }
   const duration = overlapYears(fiYear, valuationDate, fiYear,
-    Math.floor(fiYear) + stress.badYears);
+    fiYear + stress.badYears);
   return (1 - stress.crash) * ((1 + stress.badReturn) / (1 + normalReturn)) ** duration;
 }
 
@@ -96,10 +119,11 @@ const withdrawInvestments = (balances, amount, toCash = false) => {
 const growBalances = (balances, duration, cashReturn, investmentReturn) => {
   for (const b of balances) {
     b.cash *= (1 + cashReturn) ** duration;
-    const ia = (b.ia || 0) * (1 + investmentReturn) ** duration;
+    const accountReturn = b.stressReturn ?? b.accountReturn ?? investmentReturn;
+    const ia = (b.ia || 0) * (1 + accountReturn) ** duration;
     // Stress overrides affect both exposed buckets; ordinary base returns retain
     // their separate after-tax approximation.
-    const ordinaryReturn = b.stressReturn ?? b.brokerageReturn ?? investmentReturn;
+    const ordinaryReturn = b.stressOrdinary ?? b.stressReturn ?? b.brokerageReturn ?? investmentReturn;
     b.invested = (b.invested - (b.ia || 0)) * (1 + ordinaryReturn) ** duration + ia;
     if (b.ia !== undefined) { b.ia = ia; b.elapsed += duration; }
   }
@@ -129,8 +153,8 @@ const spendPortfolio = (balances, amount, reserve = 0) => {
  * Investment-account exits reserve tax immediately; ordinary assets retain
  * their separately disclosed after-tax approximation.
  */
-export function retirementStep(opening, withdrawal, duration, cashReturn, investmentReturn, reserve = 0) {
-  const balances = opening.map((b) => ({ ...b }));
+export function retirementStep(opening, withdrawal, duration, cashReturn, investmentReturn, reserve = 0, inPlace = false) {
+  const balances = inPlace ? opening : opening.map((b) => ({ ...b }));
   const priorTax = opening.reduce((s, b) => s + (b.taxPaid || 0), 0);
   let shortfall = reserveCash(balances, reserve);
   const spent = spendPortfolio(balances, withdrawal, reserve);
@@ -146,28 +170,28 @@ export function retirementStep(opening, withdrawal, duration, cashReturn, invest
     investmentTax: balances.reduce((s, b) => s + (b.taxPaid || 0), 0) - priorTax };
 }
 
-// Accumulation deficits are funded at period end, cash first. Positive savings
-// retain the existing annuity convention. No borrowing or later recovery from
-// an unfunded expense is assumed. The retirement-only reserve is not active yet.
+// Salary, savings and deficits settle at month end, including partial months.
+const investedSaving = (grossAnnual, monthlyFee = 0) => Math.max(0, grossAnnual - 12 * monthlyFee);
 export function accumulationStep(opening, surplus, years, cashReturn, investmentReturn, shares) {
   const balances = opening.map((b) => ({ ...b }));
   let shortfall = opening.shortfall || 0;
-  if (surplus >= 0 && !shortfall) {
-    for (let elapsed = 0; elapsed < years; elapsed += 1) {
-      const duration = Math.min(1, years - elapsed);
-      growBalances(balances, duration, cashReturn, investmentReturn);
-      // Paid in at the end of the step, so the deposit is its own principal.
-      for (const [i, b] of balances.entries()) depositInvestment(b, surplus * shares[i] * duration);
-    }
-  } else if (!shortfall) {
-    for (let elapsed = 0; elapsed < years; elapsed += 1) {
-      const duration = Math.min(1, years - elapsed);
-      growBalances(balances, duration, cashReturn, investmentReturn);
+  const start = opening[0]?.elapsed || 0;
+  for (let t = start; t < start + years && shortfall <= MONEY_EPSILON;) {
+    const end = Math.min(start + years, (Math.floor(t * 12 + 1e-8) + 1) / 12);
+    const duration = end - t;
+    growBalances(balances, duration, cashReturn, investmentReturn);
+    if (surplus >= 0) {
+      for (let i = 0; i < balances.length; i++)
+        depositInvestment(balances[i], investedSaving(surplus * shares[i], balances[i].monthlyFee) * duration);
+    } else {
       shortfall += spendPortfolio(balances, -surplus * duration).shortfall;
-      if (shortfall > 1e-6) break;
+      if (shortfall > MONEY_EPSILON) shortfall += -surplus * (start + years - end);
     }
+    t = end;
   }
   balances.shortfall = shortfall;
+  if (shortfall > MONEY_EPSILON) balances.firstGapMonth = opening.firstGapMonth ??
+    Math.max(1, Math.ceil(balances[0].elapsed * 12 - 1e-8));
   return balances;
 }
 
@@ -175,14 +199,14 @@ export function accumulationStep(opening, surplus, years, cashReturn, investment
 
 /** Estonian take-home from a gross annual salary. */
 export function netFromGross(grossAnnual, { pillar2Rate = 0.02, pensionAge = false } = {}) {
-  const ui = grossAnnual * RATES.unemploymentInsuranceEmployee;
+  const ui = pensionAge ? 0 : grossAnnual * RATES.unemploymentInsuranceEmployee;
   const p2 = grossAnnual * pillar2Rate;
   const exemption =
     12 * (pensionAge ? RATES.basicExemptionPensionAge : RATES.basicExemptionMonthly);
   const taxable = Math.max(0, grossAnnual - ui - p2 - exemption);
   const incomeTax = taxable * RATES.incomeTax;
   return {
-    gross: grossAnnual,
+    gross: grossAnnual, exemption,
     unemploymentInsurance: ui,
     pillar2Employee: p2,
     pillar2State: grossAnnual * RATES.pillar2.stateRate,
@@ -194,11 +218,11 @@ export function netFromGross(grossAnnual, { pillar2Rate = 0.02, pensionAge = fal
 }
 
 /** Full Pillar III payment, deductible portion, and salary-only refund estimate. */
-export function pillar3(grossAnnual, contributionAnnual = null, { pillar2Rate = 0.02 } = {}) {
+export function pillar3(grossAnnual, contributionAnnual = null, { pillar2Rate = 0.02, pensionAge = false } = {}) {
   const cap = Math.min(RATES.pillar3.maxAnnual, grossAnnual * RATES.pillar3.maxShareOfGross);
   const contribution = contributionAnnual === null ? cap : Math.max(0, contributionAnnual);
   const deductible = Math.min(contribution, cap);
-  const incomeTaxPaid = netFromGross(grossAnnual, { pillar2Rate }).incomeTax;
+  const incomeTaxPaid = netFromGross(grossAnnual, { pillar2Rate, pensionAge }).incomeTax;
   // The refund is a deduction against your own tax: no tax, no refund, and it
   // cannot be transferred to a spouse.
   const refund = Math.min(deductible * RATES.pillar3.refundRate, incomeTaxPaid);
@@ -344,14 +368,15 @@ export function pillarProjection({
   const gross = (grossMonthly || 0) * 12;
   const ages = pensionAges(birthYear);
   const ageNow = currentYear - birthYear;
-  const unlockAge = ages.pillarUnlockAge;
-  const stopAge = Math.min(workUntilAge ?? unlockAge, unlockAge);
+  const stopAge = workUntilAge ?? ages.pillarUnlockAge;
+  const unlockAge = Math.max(ageNow, ages.pillarUnlockAge, stopAge);
   const yearsWorking = Math.max(0, stopAge - ageNow);
   const yearsToUnlock = Math.max(0, unlockAge - ageNow);
   const idleYears = yearsToUnlock - yearsWorking;
 
-  const tax = netFromGross(gross, { pillar2Rate });
-  const p3 = pillar3(gross, pillar3Annual, { pillar2Rate });
+  const payroll = { pillar2Rate, pensionAge: ageNow > ages.statePensionAge };
+  const tax = netFromGross(gross, payroll);
+  const p3 = pillar3(gross, pillar3Annual, payroll);
 
   const ownAnnual = gross * pillar2Rate;
   const stateAnnual = gross * RATES.pillar2.stateRate;
@@ -390,23 +415,35 @@ export function pillarProjection({
 
 // ----------------------------------------------------------------- mortgage
 
-export function mortgage({ price, deposit, termYears, rate, collateralValue = price }) {
+export function mortgage({ price, deposit, termYears, rate, collateralValue = price,
+  resetMonths = 0, resetRate = null }) {
   const loan = Math.max(0, price - Math.min(price, deposit));
-  const ltv = collateralValue > 0 ? loan / collateralValue : Infinity;
-  const pay = (r) => {
-    const i = r / 12, n = termYears * 12;
-    return i === 0 ? loan / n : (loan * i) / (1 - (1 + i) ** -n);
+  const ltv = loan === 0 ? 0 : collateralValue > 0 ? loan / collateralValue : Infinity;
+  const months = termYears * 12;
+  const pay = (r, principal = loan, n = months) => {
+    const i = r / 12;
+    return i === 0 ? principal / n : principal * i / -Math.expm1(-n * Math.log1p(i));
+  };
+  const balance = (principal, r, n, k) => {
+    if (k >= n) return 0;
+    if (r === 0) return principal * (1 - k / n);
+    const log = Math.log1p(r / 12);
+    return principal * Math.expm1((k - n) * log) / Math.expm1(-n * log);
   };
   const monthly = pay(rate);
-  const stressed = pay(Math.max(rate, RATES.mortgage.stressRate));
+  const reset = resetRate != null && resetMonths > 0 && resetMonths < months;
+  const firstTerm = reset ? resetMonths : months;
+  const remaining = balance(loan, rate, months, firstTerm);
+  const next = reset ? pay(resetRate, remaining, months - firstTerm) : monthly;
   return {
-    loan, ltv, monthly, stressedMonthly: stressed,
-    totalInterest: monthly * termYears * 12 - loan,
-    withinLtvLimit: ltv <= RATES.mortgage.maxLtv,
+    loan, ltv, monthly, stressedMonthly: pay(Math.max(rate, RATES.mortgage.stressRate)),
+    resetMonthly: reset ? next : null,
+    totalInterest: monthly * firstTerm + next * (months - firstTerm) - loan,
+    withinLtvLimit: loan === 0 || (collateralValue > 0 && loan <= collateralValue * RATES.mortgage.maxLtv + MONEY_EPSILON),
     balanceAfter(years) {
-      const i = rate / 12, n = termYears * 12, k = Math.min(years * 12, n);
-      if (i === 0) return loan * (1 - k / n);
-      return (loan * ((1 + i) ** n - (1 + i) ** k)) / ((1 + i) ** n - 1);
+      const k = Math.max(0, years * 12);
+      return k <= firstTerm ? balance(loan, rate, months, k)
+        : balance(remaining, resetRate, months - firstTerm, k - firstTerm);
     },
   };
 }
@@ -422,10 +459,15 @@ export function simulate(input) {
   const hh = input.household;
   const people = input.persons.map((p) => ({ ...p }));
 
+  const currentYear = input.currentYear || RATES.year;
   // ---- income -------------------------------------------------------------
   for (const p of people) {
     const gross = (p.income.grossMonthly || 0) * 12;
-    const derived = netFromGross(gross, { pillar2Rate: p.pillar2Rate ?? 0.02 });
+    const payroll = { pillar2Rate: p.pillar2Rate ?? 0.02,
+      pensionAge: currentYear - p.birthYear > pensionAges(p.birthYear).statePensionAge };
+    const derived = netFromGross(gross, payroll);
+    p.breakStart = (p.pauseAfterMonths || 0) / 12;
+    p.breakEnd = p.breakStart + (p.pauseMonths || 0) / 12;
     p.grossAnnual = gross;
     p.estimatedServicePerYear = pensionServicePerYear(gross);
     // Trust an explicitly supplied net figure over the model.
@@ -433,10 +475,9 @@ export function simulate(input) {
     p.tax = derived;
     // Unspecified means "not contributing", not "assume the maximum" - otherwise
     // the unused-allowance finding would never surface for someone who hasn't started.
-    p.pillar3 = pillar3(gross, p.pillar3Annual ?? 0, {
-      pillar2Rate: p.pillar2Rate ?? 0.02,
-    });
-    p.employed = gross > 0;
+    p.pillar3 = pillar3(gross, p.pillar3Annual ?? 0, payroll);
+    // A net salary identifies an earner but cannot establish pension contributions.
+    p.employed = gross > 0 || p.netAnnual > 0;
   }
 
   // Non-salary income belongs to the person who owns the asset producing it,
@@ -447,20 +488,24 @@ export function simulate(input) {
   if (legacyRental) people[0].otherNetAnnual += legacyRental;
 
   const rentalNet = people.reduce((s, p) => s + p.otherNetAnnual, 0);
-  const householdNetIncome = people.reduce((s, p) => s + p.netAnnual + p.otherNetAnnual, 0);
+  const paused = (p, date) => date >= currentYear + p.breakStart && date < currentYear + p.breakEnd;
+  const paidYears = (p, years) => years - overlapYears(0, years, p.breakStart, p.breakEnd);
+  const salaryAt = (p, date) => paused(p, date) ? 0 : p.netAnnual;
+  const incomeAt = date => people.reduce((sum, p) => sum + salaryAt(p, date) + p.otherNetAnnual, 0);
+  const householdNetIncome = incomeAt(currentYear);
 
   // ---- pension dates ------------------------------------------------------
   // Needed this early because they decide when health cover stops being an
   // expense, which feeds the spending figures below.
-  const currentYear = input.currentYear || RATES.year;
   const drawAtStatePensionAge = (a.pillarDrawAge || 'unlock') === 'statePension';
 
   // The state pension may be taken up to five years early, but each year of it
   // demands five more years of service - and a short career is precisely what
   // early retirement produces. So the request is capped by what the person has
   // actually accrued, and the cap is reported rather than silently applied.
-  const earlyRequested = Math.max(0, Math.min(
-    RATES.pillar1.maxEarlyYears, Math.round(a.statePensionEarlyYears || 0)));
+  // Keep the saved choice, but never let a hidden Pillar I setting move fund dates.
+  const earlyRequested = a.pensionPolicy === 'all' ? Math.max(0, Math.min(
+    RATES.pillar1.maxEarlyYears, Math.round(a.statePensionEarlyYears || 0))) : 0;
   const earlyAllowedFor = (serviceYears) => {
     let allowed = 0;
     for (const [years, needed] of Object.entries(RATES.pillar1.earlyDrawingServiceYears)) {
@@ -506,9 +551,9 @@ export function simulate(input) {
     }
     // Do not invent an insurer price or an official tax-free duration. Those
     // must come from a current quote / Pensionikeskus result supplied by the user.
-    p.payoutYears = p.fundPensionYears != null
-      ? Math.max(1, p.fundPensionYears) : null;
-    p.pensionTermsKnown = lumpSum || p.payoutYears != null;
+    p.payoutYears = validFundYears(p.fundPensionYears) ? p.fundPensionYears : null;
+    const term3 = p.pillar3PayoutYears ?? p.payoutYears;
+    p.pillar3Duration = validFundYears(term3) ? term3 : null;
     setPillarEnd(p);
     p.ageNow = currentYear - p.birthYear;
     // Pillar I accrual comes from the accrued coefficient and nothing else. No
@@ -536,21 +581,26 @@ export function simulate(input) {
   // With no supplied end date, dependent costs continue for the whole plan. It
   // is safer to overfund an unknown liability than erase it on the FI date.
   const childCostsEndYear = s.childCostsEndYear ?? Infinity;
-  const spendNow =
-    12 * ((s.housing || 0) + (s.childCosts || 0) + (s.other || 0) + (s.buffer || 0));
-
   const purchase = hh.property?.purchase || null;
+  const debtAnnual = 12 * (purchase?.otherDebtMonthly || 0);
+  const debtEnd = purchase?.otherDebtMonths > 0 ? currentYear + purchase.otherDebtMonths / 12 : Infinity;
+  const moveDate = currentYear + (purchase?.monthsAway || 0) / 12;
+  const nonHousingAt = date => (date < debtEnd ? debtAnnual : 0) +
+    12 * ((s.other || 0) + (s.buffer || 0)) +
+    (date < childCostsEndYear ? 12 * (s.childCosts || 0) : 0);
+  const spendNow = nonHousingAt(currentYear) + 12 * (s.housing || 0);
   const mort = purchase ? mortgage(purchase) : null;
   const housingAfter = purchase ? 12 * (mort.monthly + (purchase.runningCostsMonthly || 0)) : 12 * (s.housing || 0);
-  const spendAfterMove = spendNow - 12 * (s.housing || 0) + housingAfter;
+  const spendAfterMove = nonHousingAt(moveDate) + housingAfter;
 
   // Pillar III contributions leave the counted portfolio - the balance is
   // excluded from the plan - so they reduce what can be invested. The refund
   // comes back, so only the net cost bites. Charged for every working year the
   // user enters it, even past the pot's draw date: the money really leaves, and
   // not crediting it to a pot already drawn errs on the safe side.
-  const pillar3NetCost = people.reduce(
-    (x, p) => x + Math.max(0, p.pillar3.contribution - p.pillar3.refund), 0);
+  const pillar3CostAt = date => people.reduce((sum, p) => sum + (paused(p, date) ? 0 :
+    Math.max(0, p.pillar3.contribution - p.pillar3.refund)), 0);
+  const pillar3NetCost = pillar3CostAt(moveDate);
 
   // Life cover buys protection rather than assets, so the premium leaves the
   // surplus and never appears in the portfolio.
@@ -564,9 +614,12 @@ export function simulate(input) {
   const healthInsuranceCost = people.reduce(
     (x, p) => x + (p.healthInsurance ? (p.healthInsuranceMonthly ?? RATES.healthInsurance.voluntaryMonthly) * 12 : 0), 0);
 
-  const fixedOutgoings = pillar3NetCost + lifeInsuranceCost + healthInsuranceCost;
+  const outgoingAt = date => lifeInsuranceCost + healthInsuranceCost + pillar3CostAt(date);
+  const fixedOutgoings = outgoingAt(currentYear);
   const surplusNow = householdNetIncome - spendNow - fixedOutgoings;
-  const surplusAfterMove = householdNetIncome - spendAfterMove - fixedOutgoings;
+  const incomeAfterMove = incomeAt(moveDate);
+  const stressedDebt = mort ? mort.stressedMonthly + (moveDate < debtEnd ? debtAnnual / 12 : 0) : 0;
+  const surplusAfterMove = incomeAfterMove - spendAfterMove - outgoingAt(moveDate);
 
   // Perpetual spending excludes the mortgage (a finite liability, handled as a
   // lump sum) and child costs (finite too), and nets off rental income.
@@ -596,7 +649,10 @@ export function simulate(input) {
   // is growth ON TOP of inflation - the cost of the same life rising faster
   // than the general index - applied from the day work stops.
   const g = a.spendingGrowth || 0;
-  const perpetual = discretionaryAnnual + housingRunningAnnual - rentalNet;
+  const recurringExpenses = discretionaryAnnual + housingRunningAnnual +
+    (childCostsEndYear === Infinity ? 12 * (s.childCosts || 0) : 0);
+  const fixedNet = (debtEnd === Infinity ? debtAnnual : 0) - rentalNet;
+  const perpetual = recurringExpenses + fixedNet;
 
   // ---- allocation shares --------------------------------------------------
   // The split decides ownership of the pooled money, so it has to be known
@@ -605,6 +661,18 @@ export function simulate(input) {
     p.allocationShare != null ? p.allocationShare : 1 / people.length);
   const shareSum = rawShares.reduce((x, y) => x + y, 0) || 1;
   people.forEach((p, i) => { p.share = rawShares[i] / shareSum; });
+
+  // Recalculate the split whenever the working surplus changes. The step
+  // prorates these annual rates for each full or partial month.
+  const fixedOwner = people.length === 2 && [0, 1].includes(hh.fixedSavingFor)
+    ? hh.fixedSavingFor : null;
+  const savingShares = (surplus) => {
+    if (fixedOwner == null || surplus <= 0) return people.map(p => p.share);
+    const requested = Math.max(0, hh.fixedSavingMonthly || 0);
+    const target = requested > 0 ? (requested + (people[fixedOwner].monthlyFee || 0)) * 12 : 0;
+    const fixed = Math.min(1, target / surplus);
+    return fixedOwner === 0 ? [fixed, 1 - fixed] : [1 - fixed, fixed];
+  };
 
   // ---- starting portfolios ------------------------------------------------
   // Assets stay with whoever holds them. The allocation share governs future
@@ -645,10 +713,8 @@ export function simulate(input) {
   // A negative surplus means the household is drawing down, not saving nothing.
   // Existing investments can still fund FI without new savings, but every
   // working-year deficit must be funded; it must not be clamped away.
-  const surplusAfterLoan = surplusAfterMove + (mort ? 12 * mort.monthly : 0);
-  const childRelief = Number.isFinite(childCostsEndYear) ? 12 * (s.childCosts || 0) : 0;
-  const depleting = Math.max(surplusNow, surplusAfterMove, surplusAfterLoan) + childRelief <= 0;
   const annualSaving = Math.max(0, surplusAfterMove);
+  const afterMoveShares = savingShares(annualSaving);
   const houseYears = purchase ? Math.max(0, purchase.monthsAway || 0) / 12 : Infinity;
   const inflation = a.inflation ?? DEFAULTS.inflation;
   const purchaseYear = purchase ? currentYear + houseYears : -Infinity;
@@ -657,42 +723,53 @@ export function simulate(input) {
   // nominal payment at completion; deflate thereafter. Use the calendar-year
   // opening (or completion if later) for every portion of the same year, so
   // changing the FI date cannot reprice an identical payment.
-  const mortgageAnnualIn = (year) => purchase ? 12 * mort.monthly /
+  const resetYear = mort?.resetMonthly != null ? purchaseYear + purchase.resetMonths / 12 : Infinity;
+  const mortgageAnnualIn = (year) => purchase ? 12 * (year >= resetYear ? mort.resetMonthly : mort.monthly) /
     (1 + inflation) ** Math.max(0, Math.floor(year) - purchaseYear) : 0;
   const mortgageCostBetween = (from, to) => {
     let cost = 0;
     for (let start = Math.max(from, purchaseYear); start < Math.min(to, mortgageEndYear);) {
-      const end = Math.min(to, mortgageEndYear, Math.floor(start) + 1);
+      const end = Math.min(to, mortgageEndYear, Math.floor(start) + 1, start < resetYear ? resetYear : Infinity);
       cost += mortgageAnnualIn(start) * (end - start);
       start = end;
     }
     return cost;
   };
+  const netReturn = (rate, fee) => fee ? (1 + rate) * (1 - fee) - 1 : rate;
   const initialBalances = people.map((p) => ({ cash: p.assets?.cash || 0,
     invested: p.startPortfolio - (p.assets?.cash || 0),
     ia: p.assets?.investmentAccount || 0,
     allowanceNominal: p.assets?.investmentAccountContributions || 0,
     destination: p.investmentDestination || 'investmentAccount',
     elapsed: 0, inflation, taxPaid: 0,
-    brokerageReturn: a.brokerageRealReturn ?? a.realReturn }));
+    accountReturn: netReturn(p.accountReturn ?? a.realReturn, p.managementFee),
+    brokerageReturn: netReturn(p.brokerageReturn ?? a.brokerageRealReturn ?? a.realReturn, p.managementFee),
+    managementFee: p.managementFee || 0, monthlyFee: p.monthlyFee || 0 }));
   const advance = (balances, surplus, years) => accumulationStep(balances, surplus,
-    years, a.cashRealReturn ?? 0, a.realReturn, people.map((p) => p.share));
+    years, a.cashRealReturn ?? 0, a.realReturn, savingShares(surplus));
   // What the working years save is set by the date, exactly as the need is in
   // retirement: rent until completion, then running costs and the (deflating)
   // mortgage payment until the last one, and child costs until they end. The
   // headline surplus figures above are only the rates at particular dates.
-  const surplusIn = (date) => householdNetIncome - discretionaryAnnual - fixedOutgoings -
-    (date < childCostsEndYear ? 12 * (s.childCosts || 0) : 0) -
+  const surplusIn = (date) => incomeAt(date) - nonHousingAt(date) - outgoingAt(date) -
     (!purchase || date < purchaseYear ? 12 * (s.housing || 0)
       : 12 * (purchase.runningCostsMonthly || 0) +
         (date < mortgageEndYear ? mortgageAnnualIn(date) : 0));
+  const currentSaving = Math.max(0, surplusIn(currentYear));
+  const monthlyAt = amount => savingShares(amount).map((s, i) =>
+    investedSaving(s * amount, people[i].monthlyFee) / 12);
+  const monthlyByOwner = monthlyAt(currentSaving);
+  const pauseEvents = people.filter(p => p.breakEnd > p.breakStart).flatMap(p => [p.breakStart, p.breakEnd]);
+  const workingEvents = [houseYears, resetYear - currentYear, mortgageEndYear - currentYear, childCostsEndYear - currentYear,
+    debtEnd - currentYear, ...pauseEvents].filter(Number.isFinite);
+  const depleting = ![0, ...workingEvents].some(y => y >= 0 && surplusIn(currentYear + y) > 0);
   // Advance between two points, in years from now, one flat stretch at a time.
   // Inside a deflating mortgage every calendar year is its own stretch, so each
   // payment is priced for its own year. `saved` turns the surplus into what is
   // actually paid in (CoastFIRE keeps the deficits and drops the saving).
   const accumulate = (balances, from, to, { yearly = false, saved = (x) => x } = {}) => {
     if (!(from < to)) return advance(balances, 0, 0);
-    const events = [houseYears, mortgageEndYear - currentYear, childCostsEndYear - currentYear];
+    const events = workingEvents;
     for (let t = from; t < to;) {
       const date = currentYear + t;
       let end = to;
@@ -706,10 +783,10 @@ export function simulate(input) {
     return balances;
   };
   const beforeHouse = purchase ? accumulate(initialBalances, 0, houseYears) : initialBalances;
-  const projectedAtHouse = beforeHouse.shortfall > 1e-6 ? -Infinity :
+  const projectedAtHouse = beforeHouse.shortfall > MONEY_EPSILON ? -Infinity :
     beforeHouse.reduce((s, b) => s + b.cash + netInvestments(b), 0);
-  const houseFundingShortfall = purchase
-    ? Math.max(0, cashForHouse + emergencyFund - projectedAtHouse) : 0;
+  const completionGap = reserve - projectedAtHouse;
+  const houseFundingShortfall = purchase && completionGap > MONEY_EPSILON ? completionGap : 0;
   // Memoised: the accumulation depends on nothing the solver changes, and the
   // solver asks for the same date many times. Callers must not mutate the result.
   const balancesCache = new Map();
@@ -740,7 +817,7 @@ export function simulate(input) {
   const project = (years) => {
     if (purchase && years >= houseYears && houseFundingShortfall > 0) return -Infinity;
     const balances = balancesAt(years);
-    return balances.shortfall > 1e-6 ? -Infinity : portfolioTotal(balances);
+    return balances.shortfall > MONEY_EPSILON ? -Infinity : portfolioTotal(balances);
   };
   const ownershipAt = (years) => balancesAt(years).map((b) => b.cash + b.invested);
   const retirementReserve = Math.max(0, Math.min(1e9, a.retirementCashReserve || 0));
@@ -780,20 +857,28 @@ export function simulate(input) {
   // own unlock date. Contributions stop at FI - that is the whole reason
   // retiring early costs pension, and why the FI date and the pension it
   // produces have to be solved together rather than one after the other.
-  const potAtDraw = (p, yearsToFi, kind) => {
-    const selected = kind === 'pillar2' ? p.pillar2DrawYear : p.pillar3DrawYear;
-    if (selected == null) return 0;
-    const drawYear = lumpSum ? Math.max(selected, currentYear + (Number.isFinite(yearsToFi) ? yearsToFi : 0)) : selected;
-    const yrs = Math.max(0, drawYear - currentYear);
+  const fundValue = (p, kind, yrs, yearsToFi) => {
     const contributing = Math.min(yearsToFi, yrs);
-    const idle = (v) => v * (1 + a.realReturn) ** Math.max(0, yrs - contributing);
+    const factor = end => annuityFactor(a.realReturn, end) * (1 + a.realReturn) ** Math.max(0, yrs - end);
+    let deposits = factor(contributing);
+    if (p.breakEnd > p.breakStart && contributing > p.breakStart) {
+      const resume = Math.min(contributing, p.breakEnd);
+      deposits = factor(p.breakStart) + annuityFactor(a.realReturn, contributing - resume) *
+        (1 + a.realReturn) ** (yrs - contributing);
+    }
     if (kind === 'pillar2') {
       const rate = (p.pillar2Rate ?? 0.02) + RATES.pillar2.stateRate;
       return (p.assets?.pillar2 || 0) * (1 + a.realReturn) ** yrs +
-        idle(p.grossAnnual * rate * annuityFactor(a.realReturn, contributing));
+        p.grossAnnual * rate * deposits;
     }
     return (p.assets?.pillar3 || 0) * (1 + a.realReturn) ** yrs +
-      idle(p.pillar3.contribution * annuityFactor(a.realReturn, contributing));
+      p.pillar3.contribution * deposits;
+  };
+  const potAtDraw = (p, yearsToFi, kind) => {
+    const selected = kind === 'pillar2' ? p.pillar2DrawYear : p.pillar3DrawYear;
+    if (selected == null) return 0;
+    const yrs = Math.max(0, selected - currentYear, Number.isFinite(yearsToFi) ? yearsToFi : 0);
+    return fundValue(p, kind, yrs, yearsToFi);
   };
   const potAtUnlock = (p, yearsToFi) =>
     potAtDraw(p, yearsToFi, 'pillar2') + potAtDraw(p, yearsToFi, 'pillar3');
@@ -805,7 +890,8 @@ export function simulate(input) {
   // Pillar I can only be counted when the inputs establish entitlement. EU/EEA
   // aggregation can establish a right, but the cross-border pro-rata amount
   // cannot be reconstructed here, so such cases remain deliberately uncounted.
-  const stateMonthlyFor = (p, futureYears) => {
+  const stateMonthlyFor = (p, elapsed) => {
+    const futureYears = paidYears(p, elapsed);
     if (!p.pillar1UnitsKnown || !p.serviceYearsKnown) return 0;
     const estonianService = p.yearsWorkedSoFar +
       Math.max(0, futureYears) * p.estimatedServicePerYear;
@@ -830,19 +916,19 @@ export function simulate(input) {
   // plan is willing to depend on.
   const potsShare = a.potsCountedShare ?? 1;
   const stateShare = a.stateCountedShare ?? 1;
-  const potIncomeIn = (p, year, yearsToFi, stress = null, share = potsShare) => {
+  const potIncomeIn = (p, year, yearsToFi, stress = null, share = potsShare, to = year + 1) => {
     if (lumpSum) return 0; // Capital transfers are not recurring income.
-    if (!p.pensionTermsKnown) return 0;
     const from = Math.max(year, currentYear + yearsToFi);
-    const to = year + 1;
-
     let income = 0;
     for (const kind of ['pillar2', 'pillar3']) {
-      const draw = kind === 'pillar2' ? p.pillar2DrawYear : p.pillar3DrawYear;
-      if (draw == null) continue;
-      const active = overlapYears(from, to, draw, draw + p.payoutYears);
+      const selected = kind === 'pillar2' ? p.pillar2DrawYear : p.pillar3DrawYear;
+      if (selected == null) continue;
+      const draw = Math.max(selected, currentYear + yearsToFi);
+      const duration = kind === 'pillar3' ? p.pillar3Duration : p.payoutYears;
+      if (duration == null) continue;
+      const active = overlapYears(from, to, draw, draw + duration);
       if (!active) continue;
-      const base = potAtDraw(p, yearsToFi, kind) / p.payoutYears * share;
+      const base = potAtDraw(p, yearsToFi, kind) / duration * share;
       income += base * active * (1 + a.realReturn) ** Math.max(0, from - draw) *
         pensionStressFactor(currentYear + yearsToFi, Math.max(from, draw), a.realReturn, stress);
     }
@@ -852,21 +938,21 @@ export function simulate(input) {
   // The one "pension income in year Y" function. The trust shares are
   // parameters so the haircut replay can ask the same question at 100%.
   const pensionBreakdownIn = (year, yearsToFi, stress = null,
-    shares = { pots: potsShare, state: stateShare }) => {
+    shares, to) => {
     let pots = 0, state = 0;
     for (const p of people) {
       // A fund pension stops. That is the whole point of offering the choice:
       // the portfolio has to be able to take over again afterwards.
-      if (countPots && year + 1 > Math.min(p.pillar2DrawYear,
-          p.pillar3DrawYear ?? Infinity) && year < p.pillarIncomeEndYear) {
-        pots += potIncomeIn(p, year, yearsToFi, stress, shares.pots);
+      if (countPots && to > Math.min(p.pillar2DrawYear,
+          p.pillar3DrawYear ?? Infinity)) {
+        pots += potIncomeIn(p, year, yearsToFi, stress, shares.pots, to);
       }
-      if (countState && year + 1 > p.statePensionYear) {
+      if (countState && to > p.statePensionYear) {
         // Net, not gross: a qualifying fund pension is 0%-taxed but Pillar I is not,
         // and only what survives the tax can be spent.
         const gross = 12 * stateMonthlyFor(p, yearsToFi) *
           (1 + p.statePensionAdjustment);
-        const active = overlapYears(Math.max(year, currentYear + yearsToFi), year + 1,
+        const active = overlapYears(Math.max(year, currentYear + yearsToFi), to,
           p.statePensionYear, Infinity);
         state += statePensionNet(gross, {
           pensionAge: year >= p.statePensionStandardYear,
@@ -875,7 +961,6 @@ export function simulate(input) {
     }
     return { pots, state, total: pots + state };
   };
-  const pensionIncomeIn = (year, yearsToFi, stress = null) => pensionBreakdownIn(year, yearsToFi, stress).total;
 
   const lumpEvents = (y, share = potsShare, stress = null) => {
     if (!lumpSum || !countPots || share <= 0 || !Number.isFinite(y)) return [];
@@ -901,36 +986,86 @@ export function simulate(input) {
     }
     return result;
   };
-  // Split at actual receipt dates: future proceeds cannot fund earlier spending.
-  // The annual net spending estimate is spread uniformly within that year.
-  const retirementYear = (opening, withdrawal, year, y, rate = a.realReturn, share = potsShare, stress = null) => {
-    opening = opening.map((b) => ({ ...b, stressReturn:
-      stress && year < Math.floor(currentYear + y) + stress.badYears ? rate : undefined }));
-    const from = Math.max(year, currentYear + y), to = year + 1;
-    const events = lumpEvents(y, share, stress).filter((e) => e.date >= from && e.date < to)
+  // One chronological ledger for feasibility, stress tests and annual reports.
+  // Split months at receipt dates so no payment can cover an earlier gap.
+  const retirementYear = (opening, year, y, rate = a.realReturn, stress = null, full = false) => {
+    const fiYear = currentYear + y;
+    const shares = full ? { pots: 1, state: 1 } : { pots: potsShare, state: stateShare };
+    const balances = opening.map(b => ({ ...b }));
+    let cursor = Math.max(year, fiYear);
+    const events = lumpEvents(y, shares.pots, stress).filter(e => e.date >= cursor && e.date < year + 1)
       .sort((a, b) => a.date - b.date);
-    if (!events.length) return { ...retirementStep(opening, withdrawal, to - from,
-      a.cashRealReturn ?? 0, rate, retirementReserve), lumpGross: 0, lumpTax: 0, lumpNet: 0 };
-    let balances = opening.map((b) => ({ ...b })), cursor = from;
-    const totals = { shortfall: 0, fromCash: 0, fromInvestments: 0, cashGrowth: 0,
-      investmentGrowth: 0, investmentTax: 0, lumpGross: 0, lumpTax: 0, lumpNet: 0 };
-    const advanceTo = (end) => {
-      if (end <= cursor) return;
-      const step = retirementStep(balances, withdrawal * (end - cursor) / (to - from),
-        end - cursor, a.cashRealReturn ?? 0, rate, retirementReserve);
-      balances = step.balances;
-      for (const key of ['shortfall', 'fromCash', 'fromInvestments', 'cashGrowth', 'investmentGrowth', 'investmentTax']) totals[key] += step[key];
-      cursor = end;
-    };
-    for (const event of events) {
-      advanceTo(event.date);
-      creditLump(balances, event);
-      totals.lumpGross += event.gross;
-      totals.lumpTax += event.tax;
-      totals.lumpNet += event.credited;
+    const totals = { balances, need: 0, pots: 0, state: 0, fromPortfolio: 0, unusedPension: 0,
+      shortfall: 0, fromCash: 0, fromInvestments: 0, cashGrowth: 0, investmentGrowth: 0,
+      investmentTax: 0, lumpGross: 0, lumpTax: 0, lumpNet: 0 };
+    const boundaries = [];
+    for (const p of people) {
+      if (countState && shares.state > 0 && stateMonthlyFor(p, y) > 0) boundaries.push(p.statePensionYear);
+      if (countPots && shares.pots > 0 && !lumpSum) {
+        for (const [date, term, kind] of [[p.pillar2DrawYear, p.payoutYears, 'pillar2'], [p.pillar3DrawYear, p.pillar3Duration, 'pillar3']]) {
+          if (date != null && term != null && potAtDraw(p, y, kind) > 0) boundaries.push(date, Math.max(date, fiYear) + term);
+        }
+      }
     }
-    advanceTo(to);
-    return { balances, ...totals };
+    let event = 0;
+    for (let month = 1; month <= 12; month++) {
+      const limit = year + month / 12;
+      while (cursor < limit) {
+        while (event < events.length && events[event].date <= cursor) {
+          const e = events[event++];
+          creditLump(balances, e);
+          totals.lumpGross += e.gross;
+          totals.lumpTax += e.tax;
+          totals.lumpNet += e.credited;
+        }
+        const end = Math.min(limit, events[event]?.date ?? Infinity);
+        // Price each pension interval separately, but withdraw the combined gap
+        // at month start. A tiny pension must not delay the rest of the bills.
+        let withdrawal = 0;
+        for (let from = cursor; from < end;) {
+          let to = end;
+          for (const date of boundaries) if (date > from && date < to) to = date;
+          const need = needIn(from, to, fiYear);
+          const income = pensionBreakdownIn(from, y, stress, shares, to);
+          withdrawal += Math.max(0, need - income.total);
+          totals.need += need;
+          totals.pots += income.pots;
+          totals.state += income.state;
+          totals.unusedPension += Math.max(0, income.total - need);
+          from = to;
+        }
+        // Stress years run from the FI anniversary. Blend growth across an
+        // anniversary inside a month without moving the withdrawal date.
+        if (stress?.badYears) {
+          const index = Math.floor(cursor - fiYear + 1e-10);
+          const fraction = Math.min(1, Math.max(0, (fiYear + index + 1 - cursor) / (end - cursor)));
+          const stressed = i => stress.path?.[i] ?? stress.badReturn;
+          for (const b of balances) {
+            const blend = normal => {
+              if (index >= stress.badYears) return normal;
+              const first = netReturn(stressed(index), b.managementFee);
+              if (fraction === 1) return first;
+              const next = index + 1 < stress.badYears ? netReturn(stressed(index + 1), b.managementFee) : normal;
+              return (1 + first) ** fraction * (1 + next) ** (1 - fraction) - 1;
+            };
+            b.stressReturn = blend(b.accountReturn);
+            b.stressOrdinary = blend(b.brokerageReturn);
+          }
+        }
+        const step = retirementStep(balances, withdrawal, end - cursor,
+          a.cashRealReturn ?? 0, rate, retirementReserve, true);
+        totals.fromPortfolio += withdrawal;
+        totals.shortfall += step.shortfall;
+        totals.fromCash += step.fromCash;
+        totals.fromInvestments += step.fromInvestments;
+        totals.cashGrowth += step.cashGrowth;
+        totals.investmentGrowth += step.investmentGrowth;
+        totals.investmentTax += step.investmentTax;
+        if (totals.shortfall > MONEY_EPSILON) return totals;
+        cursor = end;
+      }
+    }
+    return totals;
   };
 
   // The plan has to hold until the youngest person reaches the planning age.
@@ -939,10 +1074,7 @@ export function simulate(input) {
 
   // What a year costs, in today's money: the base plus health cover, grown by
   // however many years have passed since work stopped.
-  const needIn = (year, fiYear) => {
-    const from = Math.max(year, fiYear);
-    const to = year + 1;
-    if (from >= to) return 0;
+  const needIn = (from, to, fiYear) => {
     const duration = to - from;
     const housing = purchase
       ? 12 * (s.housing || 0) * overlapYears(from, to, -Infinity, purchaseYear) +
@@ -951,10 +1083,10 @@ export function simulate(input) {
     const mortgageCost = mortgageCostBetween(from, to);
     const childCost = 12 * (s.childCosts || 0) *
       overlapYears(from, to, -Infinity, childCostsEndYear);
-    const base = (discretionaryAnnual - rentalNet) * duration +
+    const base = discretionaryAnnual * duration +
       housing + childCost + healthCostBetween(from, to);
     // Lifestyle growth does not reprice the contractual mortgage payment.
-    return base * (1 + g) ** Math.max(0, from - fiYear) + mortgageCost;
+    return base * (1 + g) ** Math.max(0, Math.floor(from) - fiYear) - rentalNet * duration + mortgageCost + debtAnnual * overlapYears(from, to, -Infinity, debtEnd);
   };
 
   // The floor the portfolio may never drop below.
@@ -967,25 +1099,24 @@ export function simulate(input) {
   //               pension stops outright. Counting those as permanent would be
   //               the optimistic error.
   //
-  // It binds only once every permanent income has arrived. Before then the walk
-  // already requires the money not to run out, and demanding perpetual capacity
-  // from day one would make the state pension worthless to a perpetual plan -
-  // the same conflation as tying the pension setting to the portfolio's job.
-  // Keyed off whether permanent income actually arrives, not off which option is
-  // selected: believing the state pension at 0% means none arrives, so the floor
-  // binds from the start exactly as it does when the pension is not counted.
-  const permanentIncomeFrom = () => countState && stateShare > 0
-    ? Math.max(...people.map((p) => p.statePensionYear)) : -Infinity;
+  // Credit only the discounted value of established lifelong income.
+  // Bridge spending and partial first payments still use the dated schedule.
+  const permanentCredit = (date, y) => countState && stateShare > 0
+    ? people.reduce((sum, p) => {
+        if (p.statePensionYear >= planEndYear) return sum;
+        const gross = 12 * stateMonthlyFor(p, y) * (1 + p.statePensionAdjustment);
+        const net = statePensionNet(gross, { pensionAge: true }).net;
+        return sum + net * stateShare / (1 + a.swr) ** Math.max(0, p.statePensionYear - date);
+      }, 0) : 0;
   const floorIn = (perpetualFloor, year, fiYear, y) => {
     if (!perpetualFloor) return 0;
-    if (year < permanentIncomeFrom()) return 0;
     if (g >= a.swr) return Infinity;
-    const spend = (perpetual + ongoingHealthAnnual) * (1 + g) ** Math.max(0, year - fiYear);
-    const permanent = countState ? pensionBreakdownIn(year, y).state : 0;
+    const spend = (recurringExpenses + ongoingHealthAnnual) * (1 + g) ** Math.max(0, year - fiYear);
+    const permanent = permanentCredit(Math.max(year, fiYear), y);
     // Spending grows at g in real terms; the indexed pension is flat in real
     // terms. Capitalise the two streams separately instead of pretending the
     // pension grows at the household's lifestyle-growth rate.
-    return Math.max(0, spend / (a.swr - g) - permanent / a.swr);
+    return Math.max(0, spend / (a.swr - g) + (fixedNet - permanent) / a.swr);
   };
 
   // One walk answers both questions. The pension settings feed it identically
@@ -996,17 +1127,17 @@ export function simulate(input) {
     let balances = suppliedBalances ? suppliedBalances.map((b) => ({ ...b }))
       : retirementBalances(portfolioAtStop, y);
     const fiYear = currentYear + y;
-    if (balances.some((b) => b.cash < -1e-6 || b.invested < -1e-6)) return false;
+    if (balances.some((b) => b.cash < -MONEY_EPSILON || b.invested < -MONEY_EPSILON)) return false;
     const opening = openingWithLumps(balances, y);
-    if (fiYear >= planEndYear || reserveCash(opening, retirementReserve) > 1e-6) return false;
+    if (fiYear >= planEndYear || reserveCash(opening, retirementReserve) > MONEY_EPSILON) return false;
     // Checked on day one as well as every year after: a portfolio that only
     // clears the floor once it has grown was never perpetual-safe to begin with.
-    if (spendableTotal(opening) - retirementReserve < floorIn(perpetualFloor, Math.floor(fiYear), fiYear, y) - 1e-6) return false;
+    if (spendableTotal(opening) - retirementReserve < floorIn(perpetualFloor, Math.floor(fiYear), fiYear, y) - MONEY_EPSILON) return false;
     for (let year = Math.floor(fiYear); year < planEndYear; year++) {
-      const step = retirementYear(balances, Math.max(0, needIn(year, fiYear) - pensionIncomeIn(year, y)), year, y);
-      if (step.shortfall > 1e-6) return false;
+      const step = retirementYear(balances, year, y);
+      if (step.shortfall > MONEY_EPSILON) return false;
       balances = step.balances;
-      if (spendableTotal(balances) - retirementReserve < floorIn(perpetualFloor, year + 1, fiYear, y) - 1e-6) return false;
+      if (spendableTotal(balances) - retirementReserve < floorIn(perpetualFloor, year + 1, fiYear, y) - MONEY_EPSILON) return false;
     }
     return true;
   };
@@ -1017,10 +1148,12 @@ export function simulate(input) {
       lastsFrom(project(y), y, perpetualFloor);
     const horizon = Math.min(100, planEndYear - currentYear - 1e-6);
     if (horizon <= 0 || houseFundingShortfall > 0) return Infinity;
-    const events = [houseYears, mortgageEndYear - currentYear];
+    const events = [...workingEvents];
     for (const p of people) {
       for (const date of [p.pillar2DrawYear, p.pillar3DrawYear,
-        p.statePensionYear, p.pillarIncomeEndYear, healthEndFor(p)]) {
+        p.statePensionYear, p.pillarIncomeEndYear, healthEndFor(p),
+        p.pillar2DrawYear + (p.payoutYears ?? 0),
+        p.pillar3DrawYear == null ? null : p.pillar3DrawYear + (p.pillar3Duration ?? 0)]) {
         if (date != null) events.push(date - currentYear);
       }
     }
@@ -1053,7 +1186,7 @@ export function simulate(input) {
       const workingYears = Math.max(0, Math.min(
         Number.isFinite(yearsToStop) ? yearsToStop : 0,
         p.statePensionStandardYear - early - currentYear));
-      const service = p.yearsWorkedSoFar + workingYears * p.estimatedServicePerYear;
+      const service = p.yearsWorkedSoFar + paidYears(p, workingYears) * p.estimatedServicePerYear;
       if (earlyAllowedFor(service) >= early) return early;
     }
     return 0;
@@ -1149,13 +1282,13 @@ export function simulate(input) {
       if (y >= stopAt) return null;
       if (purchase && y < houseYears) continue; // house funding is not yet complete
       const opening = balancesAt(y);
-      if (opening.shortfall > 1e-6) continue;
+      if (opening.shortfall > MONEY_EPSILON) continue;
       // Stop positive saving, not spending deficits. Keep the same cash-first
       // withdrawals, calendar-year mortgage deflation and dated cost changes
       // as accumulation. Configured earnings and pension contributions continue.
       const balances = accumulate(opening, y, stopAt,
         { yearly: true, saved: (surplus) => Math.min(0, surplus) });
-      if (balances.shortfall > 1e-6) continue;
+      if (balances.shortfall > MONEY_EPSILON) continue;
       if (lastsFrom(portfolioTotal(balances), stopAt, perpetualMode, balances)) {
         return { years: y, age: ageNow + y, year: currentYear + y, portfolio: portfolioTotal(opening) };
       }
@@ -1164,35 +1297,29 @@ export function simulate(input) {
   };
 
   // ---- how much shock this absorbs ----------------------------------------
-  // A deterministic stress test, which is the whole point of it: no historical
-  // series, no overlapping windows, no US-data-for-a-European compromise. Just
-  // "how bad an opening can this plan take before it fails", which is arithmetic
-  // and answerable exactly.
-  //
-  // Spending and state pensions stay unchanged. Market-exposed pension income
+  // Opening shocks and historical return sequences. Spending and state pensions stay unchanged. Market-exposed pension income
   // and lump sums are recalculated under the same shock as accessible investments.
   const resilience = () => {
     if (!Number.isFinite(yearsToFi)) return null;
     // Every retirement year the plan has to pay for, the part-year at FI included.
     const horizon = Math.max(0, Math.ceil(planEndYear - Math.floor(currentYear + yearsToFi)));
     if (!horizon) return null;
-    const survives = (badYears, badReturn, crash = 0) => {
-      const stress = { badYears, badReturn, crash };
+    const fullYears = Math.floor(planEndYear - (currentYear + yearsToFi));
+    const survives = (badYears, badReturn, crash = 0, path = null) => {
+      const stress = { badYears, badReturn, crash, path };
       let balances = retirementBalances(fiTarget, yearsToFi);
       for (const b of balances) { b.invested *= 1 - crash; b.ia *= 1 - crash; }
       const fiYear = currentYear + yearsToFi;
-      if (spendableTotal(openingWithLumps(balances, yearsToFi, potsShare, stress)) - retirementReserve < floorIn(perpetualMode, Math.floor(fiYear), fiYear, yearsToFi) - 1e-6) {
+      if (spendableTotal(openingWithLumps(balances, yearsToFi, potsShare, stress)) - retirementReserve < floorIn(perpetualMode, Math.floor(fiYear), fiYear, yearsToFi) - MONEY_EPSILON) {
         return false;
       }
       for (let i = 0; i < horizon; i++) {
         const paymentYear = Math.floor(fiYear) + i;
-        const withdrawal = Math.max(0, needIn(paymentYear, fiYear) - pensionIncomeIn(paymentYear, yearsToFi, stress));
-        const step = retirementYear(balances, withdrawal, paymentYear, yearsToFi,
-          i < badYears ? badReturn : a.realReturn, potsShare, stress);
-        if (step.shortfall > 1e-6) return false;
+        const step = retirementYear(balances, paymentYear, yearsToFi, a.realReturn, stress);
+        if (step.shortfall > MONEY_EPSILON) return false;
         balances = step.balances;
         const year = Math.floor(fiYear) + i + 1;
-        if (spendableTotal(balances) - retirementReserve < floorIn(perpetualMode, year, fiYear, yearsToFi) - 1e-6) return false;
+        if (spendableTotal(balances) - retirementReserve < floorIn(perpetualMode, year, fiYear, yearsToFi) - MONEY_EPSILON) return false;
       }
       return true;
     };
@@ -1204,11 +1331,13 @@ export function simulate(input) {
       let n = 0;
       while (n <= horizon && survives(n, rate)) n++;
       const years = n - 1;
-      return { years: Math.min(years, horizon), all: years >= horizon };
+      return { years: Math.min(years, fullYears), all: years >= horizon };
     };
     // Largest immediate fall it still recovers from.
     let lo = 0, hi = 0.95;
-    if (survives(0, a.realReturn, 0)) {
+    const crashLimitReached = survives(0, a.realReturn, hi);
+    if (crashLimitReached) lo = hi;
+    else if (survives(0, a.realReturn, 0)) {
       for (let i = 0; i < 40; i++) {
         const mid = (lo + hi) / 2;
         if (survives(0, a.realReturn, mid)) lo = mid; else hi = mid;
@@ -1216,27 +1345,30 @@ export function simulate(input) {
     }
     const flat = countBad(0), bear = countBad(-0.10);
     return {
+      historicalWindows: [3, 6].filter(n => n <= fullYears).flatMap(n =>
+        historicalReturns.slice(n - 1).map((_, i) => ({
+          start: 2018 + i, end: 2018 + i + n - 1,
+          holds: survives(n, 0, 0, historicalReturns.slice(i, i + n)),
+        }))),
+      historicalOpening: fullYears >= 2 ? survives(2, 0, 0, openingReturns) : null,
+      reversedOpening: fullYears >= 2 ? survives(2, 0, 0, [...openingReturns].reverse()) : null,
       flatYears: flat.years, flatAll: flat.all,
       bearYears: bear.years, bearAll: bear.all,
-      crash: lo, horizonYears: horizon,
+      crash: lo, crashLimitReached, horizonYears: fullYears,
     };
   };
 
-  // ---- what the haircut buys ----------------------------------------------
-  // Believing a pension at less than 100% forces a larger portfolio, and that
-  // extra IS the safety margin. Replay the same plan with the pensions paying in
-  // full: whatever is left at the end is what the caution cost, expressed as
-  // what you would have if it turns out to have been unnecessary.
+  // Replay only selected pension sources at full confidence on the same FI date.
+  // This is the entire closing balance. Compare it with the scheduled closing
+  // balance below to isolate the effect of receiving the full payments.
   let haircutBuffer = null;
-  if (Number.isFinite(yearsToFi) && (countPots || countState) &&
-      (potsShare < 1 || stateShare < 1)) {
+  if (Number.isFinite(yearsToFi) &&
+      ((countPots && potsShare < 1) || (countState && stateShare < 1))) {
     let balances = retirementBalances(fiTarget, yearsToFi);
     for (let year = Math.floor(currentYear + yearsToFi); year < planEndYear; year++) {
       // The same income as the schedule, un-haircut - including the part-years
       // at FI and at the first state-pension payment.
-      const income = pensionBreakdownIn(year, yearsToFi, null, { pots: 1, state: 1 }).total;
-      balances = retirementYear(balances, Math.max(0, needIn(year, currentYear + yearsToFi) - income),
-        year, yearsToFi, a.realReturn, 1).balances;
+      balances = retirementYear(balances, year, yearsToFi, a.realReturn, null, true).balances;
     }
     haircutBuffer = Math.max(0, portfolioTotal(balances));
   }
@@ -1251,26 +1383,24 @@ export function simulate(input) {
     for (let year = Math.floor(currentYear + yearsToFi); year < planEndYear; year++) {
       const health = healthCostBetween(
         Math.max(year, currentYear + yearsToFi), year + 1);
-      const need = needIn(year, currentYear + yearsToFi);
-      const income = pensionBreakdownIn(year, yearsToFi);
-      const fromPortfolio = Math.max(0, need - income.total);
       const opening = portfolioTotal(balances);
       const openingCash = bucketTotal(balances, 'cash');
       const openingInvestments = bucketTotal(balances, 'invested');
       const investedFor = year + 1 - Math.max(year, currentYear + yearsToFi);
-      const step = retirementYear(balances, fromPortfolio, year, yearsToFi);
+      const step = retirementYear(balances, year, yearsToFi);
+      const { need, fromPortfolio } = step;
       balances = step.balances;
       schedule.push({
         year,
         ages: people.map((p) => p.ageNow + (year - currentYear)),
         need, health,
         lumpGross: step.lumpGross, lumpTax: step.lumpTax, lumpNet: step.lumpNet,
-        fromPots: income.pots,
-        fromState: income.state,
+        fromPots: step.pots,
+        fromState: step.state,
         fromPortfolio,
         // Pension income beyond what is needed is not reinvested - conservative,
         // and it keeps the portfolio line meaning "what the portfolio provides".
-        unusedPension: Math.max(0, income.total - need),
+        unusedPension: step.unusedPension,
         opening, closing: portfolioTotal(balances), investedFor,
         openingCash, openingInvestments, cash: bucketTotal(balances, 'cash'),
         investments: bucketTotal(balances, 'invested'), protectedReserve: retirementReserve,
@@ -1286,9 +1416,12 @@ export function simulate(input) {
     }
   }
 
+  // Evaluate other retirement dates before materialising actual draw dates.
+  const coastToPensionUnlock = coastAt(Math.max(...people.map(p => p.pensionUnlockYear)));
+  const coastTo60 = coastAt(primary.birthYear + 60);
   // ---- per person (ownership of the shared pot) ---------------------------
-  for (const p of people) {
-    p.annualSaving = annualSaving * p.share;
+  for (const [i, p] of people.entries()) {
+    p.annualSaving = investedSaving(annualSaving * afterMoveShares[i], p.monthlyFee);
     // What this person will own at the household FI date. The split decides
     // ownership of the pot, not who needs how much.
     p.portfolioAtFi = null;
@@ -1296,6 +1429,12 @@ export function simulate(input) {
     // age they happen to be.
     p.ageAtFi = p.ageNow + yearsToFi;
 
+    if (Number.isFinite(yearsToFi)) {
+      p.pillar2DrawYear = Math.max(p.pillar2DrawYear, currentYear + yearsToFi);
+      p.pillar2DrawAge = p.pillar2DrawYear - p.birthYear;
+      if (p.pillar3DrawYear != null) p.pillar3DrawYear = Math.max(p.pillar3DrawYear, currentYear + yearsToFi);
+      setPillarEnd(p);
+    }
     p.pensionAtUnlock = potAtUnlock(p, yearsToFi);
     p.pillar2AtDraw = potAtDraw(p, yearsToFi, 'pillar2');
     p.pillar3AtDraw = potAtDraw(p, yearsToFi, 'pillar3');
@@ -1303,17 +1442,28 @@ export function simulate(input) {
     // the assumptions above. Reported whatever the policy, so the cost of
     // ignoring them stays visible.
     // The first year's payment. It does not stay there: see potIncomeIn.
-    p.pensionIncome = !lumpSum && p.pensionTermsKnown
-      ? ((potAtDraw(p, yearsToFi, 'pillar2') + potAtDraw(p, yearsToFi, 'pillar3')) /
-              p.payoutYears) * potsShare
-      : 0;
+    const funds = lumpSum ? [] : [
+      { pillar: 'II', start: p.pillar2DrawYear, pot: p.pillar2AtDraw, duration: p.payoutYears },
+      { pillar: 'III', start: p.pillar3DrawYear, pot: p.pillar3AtDraw, duration: p.pillar3Duration },
+    ].filter(f => f.pot > 0);
+    p.missingDurations = funds.filter(f => f.duration == null).map(f => f.pillar);
+    p.pensionTermsKnown = !p.missingDurations.length;
+    p.fundPayments = funds.filter(f => f.duration != null).map(f => ({
+      ...f, end: f.start + f.duration, annual: f.pot * potsShare / f.duration,
+    }));
+    if (p.fundPayments.length) {
+      p.pillarIncomeEndYear = Math.max(...p.fundPayments.map(f => f.end));
+      p.pillarIncomeEndAge = p.pillarIncomeEndYear - p.birthYear;
+    }
+    const first = Math.min(...p.fundPayments.map(x => x.start));
+    p.pensionIncome = p.fundPayments.reduce((sum, x) => sum + (x.start === first ? x.annual : 0), 0);
     p.pensionIncomeFinal = Number.isFinite(yearsToFi)
       ? potIncomeIn(p, Math.min(planEndYear - 1,
           Number.isFinite(p.pillarIncomeEndYear) ? p.pillarIncomeEndYear - 1 : planEndYear - 1),
         yearsToFi)
       : p.pensionIncome;
     p.yearsWorkedAtFi = p.serviceYearsKnown
-      ? p.yearsWorkedSoFar + (Number.isFinite(yearsToFi) ? yearsToFi : 0) * p.estimatedServicePerYear
+      ? p.yearsWorkedSoFar + paidYears(p, Number.isFinite(yearsToFi) ? yearsToFi : 0) * p.estimatedServicePerYear
       : null;
     p.statePensionGross = 12 * stateMonthlyFor(
       p, Number.isFinite(yearsToFi) ? yearsToFi : 0) *
@@ -1323,18 +1473,27 @@ export function simulate(input) {
     });
     p.statePensionTax = stateNet.tax;
     p.statePensionIncome = stateNet.net * stateShare;
-    // The same career run to the state pension age instead of stopping at FI -
-    // the difference is what retiring early costs in state pension.
+    // Compare against working and drawing at standard age, independent of the early claim.
     p.statePensionIfWorkedOn = statePensionNet(12 * stateMonthlyFor(
-      p, Math.max(0, p.statePensionYear - currentYear)), {
-      pensionAge: p.statePensionYear >= p.statePensionStandardYear,
-    }).net * stateShare;
+      p, Math.max(0, p.statePensionStandardYear - currentYear)), { pensionAge: true }).net * stateShare;
   }
   if (Number.isFinite(yearsToFi)) {
     const owned = ownershipAt(yearsToFi);
     people.forEach((p, i) => { p.portfolioAtFi = owned[i]; });
   }
   const accumulation = [];
+  const wealth = [];
+  let firstSavingGap = null;
+  if (fixedOwner != null && hh.fixedSavingMonthly > 0) {
+    const limit = Number.isFinite(yearsToFi) ? yearsToFi : planEndYear - currentYear;
+    for (let m = 0; m / 12 < limit; m++) {
+      const available = monthlyAt(Math.max(0, surplusIn(currentYear + m / 12)))[fixedOwner];
+      if (available + MONEY_EPSILON < hh.fixedSavingMonthly) {
+        firstSavingGap = { month: m, available };
+        break;
+      }
+    }
+  }
   if (Number.isFinite(yearsToFi)) {
     const lastMonth = Math.ceil(yearsToFi * 12);
     for (let month = 0; month <= lastMonth; month += 3) {
@@ -1351,10 +1510,25 @@ export function simulate(input) {
     }
   }
 
+  if (people.length === 2 && Number.isFinite(yearsToFi)) {
+    for (const point of accumulation) {
+      if (point.years % 1 && point.years !== yearsToFi) continue;
+      const equity = purchase && point.years >= houseYears
+        ? purchase.price - mort.balanceAfter(point.years - houseYears) /
+          (1 + inflation) ** (point.years - houseYears) : 0;
+      const perPerson = people.map((p, i) => point.perPerson[i] +
+        fundValue(p, 'pillar2', point.years, yearsToFi) + fundValue(p, 'pillar3', point.years, yearsToFi) +
+        (purchase?.equityShare == null ? 0 : equity * (i ? 1 - purchase.equityShare : purchase.equityShare)));
+      wealth.push({ years: point.years, perPerson, equity });
+    }
+  }
+
+  const lastPayer = people.filter(p => p.fundPayments.length)
+    .reduce((last, p) => !last || p.pillarIncomeEndYear > last.pillarIncomeEndYear ? p : last, null);
   return {
     assumptions: a,
     currentYear,
-    income: { householdNetIncome, rentalNet, perPerson: people.map((p) => p.netAnnual) },
+    income: { householdNetIncome, rentalNet, perPerson: people.map((p) => salaryAt(p, currentYear)), incomeAfterMove },
     spending: {
       now: spendNow, afterMove: spendAfterMove, perpetual,
       // Separate the dated premium budget from permanently unconfirmed cover.
@@ -1371,9 +1545,12 @@ export function simulate(input) {
     },
     savings: {
       surplusNow, surplusAfterMove,
+      firstSavingGap,
+      monthlyByOwner,
+      transactionFees: annualSaving - monthlyAt(annualSaving).reduce((s, v) => s + 12 * v, 0),
       pillar3NetCost, lifeInsuranceCost, healthInsuranceCost,
       rateNow: householdNetIncome > 0 ? surplusNow / householdNetIncome : 0,
-      rateAfterMove: householdNetIncome > 0 ? surplusAfterMove / householdNetIncome : 0,
+      rateAfterMove: incomeAfterMove > 0 ? surplusAfterMove / incomeAfterMove : 0,
     },
     fi: {
       retirementCashReserve: retirementReserve,
@@ -1402,12 +1579,15 @@ export function simulate(input) {
       yearsSolved: yearsToFiSolved,
       resilience: resilience(),
       statePensionEarlyRequested: earlyRequested,
-      statePensionEarlyAllowed: Math.max(0, ...people.map((x) => x.statePensionEarlyYears)),
+      // The common advance is limited by the person with the shortest permitted advance.
+      statePensionEarlyAllowed: Math.min(...people.map((x) => x.statePensionEarlyYears)),
       inflation, potsShare, stateShare, haircutBuffer,
+      pensionBalanceDifference: haircutBuffer == null ? null
+        : haircutBuffer - schedule[schedule.length - 1].closing,
       // When the pots stop paying, if they do. The years after this are back on
       // the portfolio alone, plus the state pension if it is being counted.
-      pillarIncomeEndsYear: Math.max(...people.map((p) => p.pillarIncomeEndYear)),
-      pillarIncomeEndsAge: Math.max(...people.map((p) => p.pillarIncomeEndAge)),
+      pillarIncomeEndsYear: lastPayer?.pillarIncomeEndYear ?? null,
+      pillarIncomeEndsAge: lastPayer?.pillarIncomeEndAge ?? null,
       // Both answers, always, so the cost of the choice is legible.
       yearsPerpetual: yearsToFiPerpetual,
       yearsBridged: yearsToFiBridged,
@@ -1415,7 +1595,7 @@ export function simulate(input) {
         (x, p) => x + (countPots ? p.pensionIncome : 0) +
                      (countState ? p.statePensionIncome : 0), 0),
       ownershipAtFi: people.map((p) => ({
-        name: p.name, share: p.share, portfolio: p.portfolioAtFi, ageAtFi: p.ageAtFi,
+        name: p.name, share: fixedOwner == null ? p.share : null, portfolio: p.portfolioAtFi, ageAtFi: p.ageAtFi,
       })),
     },
     portfolio: {
@@ -1467,10 +1647,12 @@ export function simulate(input) {
     schedule,
     house: purchase
       ? { ...mort,
+          equityShare: purchase.equityShare ?? null,
           cashToComplete: cashForHouse, totalReserve: reserve,
           completionYear: purchaseYear,
           mortgageEndYear,
           fundsAtCompletion: projectedAtHouse,
+          firstGapMonth: beforeHouse.firstGapMonth ?? null,
           fundingShortfall: houseFundingShortfall,
           feasible: houseFundingShortfall <= 0,
           // The parts, so the total can be checked rather than trusted.
@@ -1479,12 +1661,10 @@ export function simulate(input) {
           movingCosts: purchase.movingCosts || 0,
           transactionCostRate: a.transactionCostRate,
           emergencyFundMonths: a.emergencyFundMonths,
-          // No income and a mortgage is not "unknown", it is unaffordable.
-          // 0/0 would render as "DSTI NaN%" on a page someone is reading.
-          dsti: householdNetIncome > 0
-            ? (mort.stressedMonthly + (purchase.otherDebtMonthly || 0)) /
-              (householdNetIncome / 12)
-            : (mort.stressedMonthly > 0 ? Infinity : 0) }
+          dsti: incomeAfterMove > 0 ? stressedDebt / (incomeAfterMove / 12)
+            : (stressedDebt > 0 ? Infinity : 0),
+          withinDstiLimit: stressedDebt <= 0 || (incomeAfterMove > 0 &&
+            stressedDebt <= incomeAfterMove / 12 * RATES.mortgage.maxDsti + MONEY_EPSILON) }
       : null,
     timeline: {
       ageNow,
@@ -1495,11 +1675,11 @@ export function simulate(input) {
       mortgageBalanceAtFi: mortgageAtFi,
       // Pension unlock is the last person's date; 60 is the first person's, to
       // match the headline ages, which are all theirs.
-      coastToPensionUnlock: coastAt(Math.max(...people.map((p) => p.pensionUnlockYear))),
-      coastTo60: coastAt(primary.birthYear + 60),
+      coastToPensionUnlock,
+      coastTo60,
       depleting,
       pension: ages,
-      accumulation,
+      accumulation, wealth,
       bridgeYears: Math.max(0,
         Math.max(...people.map((p) => p.pillarDrawYear)) - (currentYear + yearsToFi)),
       pensionPerPerson: people.map((p) => ({

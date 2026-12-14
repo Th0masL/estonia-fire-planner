@@ -13,18 +13,19 @@
 #   ./test/mutate.sh
 set -u
 cd "$(dirname "$0")/.."
-FILES="src/calc.js src/rules.js src/investment-account-tax.js"
-BAK=$(mktemp -d)
-for f in $FILES; do cp "$f" "$BAK/$(basename "$f")"; done
-restore() { for f in $FILES; do cp "$BAK/$(basename "$f")" "$f"; done; }
-trap 'restore; rm -rf "$BAK"' EXIT
+# Keep deliberate errors out of concurrent builds and the working tree.
+ROOT=$PWD
+WORK=$(mktemp -d) || exit 1
+trap 'rm -rf "$WORK"' EXIT
+cp -R src test package.json "$WORK/" || exit 1
+cd "$WORK" || exit 1
 
-SUITES="review-fixes audit-fixes verify crosscheck pillar3 pension-service health-coverage
+SUITES="monthly investment-account-tax roadmap-regressions verify crosscheck review-fixes audit-fixes pillar3 health-coverage
   cash-reserve mortgage-spending pension-lump-sum pension-stress funded-fi coast
-  solver-window investment-account-tax tax-integration monotonic roundtrip invariants"
+  solver-window tax-integration reference-check monotonic roundtrip pension-service invariants"
 
 apply() {
-  restore
+  cp "$ROOT/$1" "$1" || exit 1
   python3 - "$1" "$2" "$3" <<'PY'
 import sys
 p, old, new = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -44,13 +45,24 @@ check() {
     stale=$((stale + 1))
     return
   fi
-  local suite
-  for suite in $SUITES; do
+  local suite first
+  case "$name" in
+    *health\ cover*) first=health-coverage ;;
+    *tax*|*nominal*) first=investment-account-tax ;;
+    *CoastFIRE*|*child\ costs*|*pots\ mixes*|*allowance\ never\ reported*) first=review-fixes ;;
+    *mortgage*) first=roadmap-regressions ;;
+    *unemployment*) first=verify ;;
+    *Pillar\ II\ share*|*solidarity*|*draw\ taken*) first=crosscheck ;;
+    *) first=monthly ;;
+  esac
+  for suite in "$first" $SUITES; do
     if ! node "test/$suite.mjs" >/dev/null 2>&1; then
+      cp "$ROOT/$1" "$1" || exit 1
       printf '  caught    %s (by %s)\n' "$name" "$suite"
       return
     fi
   done
+  cp "$ROOT/$1" "$1" || exit 1
   printf '  SURVIVED  %s\n' "$name"
   survived=$((survived + 1))
 }
@@ -72,24 +84,24 @@ check "draw taken after growth instead of before" src/calc.js \
   shortfall += spent.shortfall;'
 
 check "spending growth added to the withdrawal rate" src/calc.js \
-  'return Math.max(0, spend / (a.swr - g) - permanent / a.swr);' \
-  'return Math.max(0, spend / (a.swr + g) - permanent / a.swr);'
+  'return Math.max(0, spend / (a.swr - g) + (fixedNet - permanent) / a.swr);' \
+  'return Math.max(0, spend / (a.swr + g) + (fixedNet - permanent) / a.swr);'
 
 check "the state's Pillar II share dropped" src/calc.js \
   'const rate = (p.pillar2Rate ?? 0.02) + RATES.pillar2.stateRate;' \
   'const rate = (p.pillar2Rate ?? 0.02);'
 
 check "unemployment insurance not deducted" src/calc.js \
-  'const ui = grossAnnual * RATES.unemploymentInsuranceEmployee;' \
+  'const ui = pensionAge ? 0 : grossAnnual * RATES.unemploymentInsuranceEmployee;' \
   'const ui = 0;'
 
 check "mortgage term read as months" src/calc.js \
-  'const i = r / 12, n = termYears * 12;' \
-  'const i = r / 12, n = termYears;'
+  'const months = termYears * 12;' \
+  'const months = termYears;'
 
 check "rental income not netted off" src/calc.js \
-  'const perpetual = discretionaryAnnual + housingRunningAnnual - rentalNet;' \
-  'const perpetual = discretionaryAnnual + housingRunningAnnual;'
+  'const fixedNet = (debtEnd === Infinity ? debtAnnual : 0) - rentalNet;' \
+  'const fixedNet = (debtEnd === Infinity ? debtAnnual : 0);'
 
 check "Pillar I solidarity half ignored" src/calc.js \
   'return solidarity * p1.solidarityWeight + insurance * (1 - p1.solidarityWeight);' \
@@ -104,24 +116,40 @@ check "fund payments ignore market returns" src/calc.js \
   'income += base * active *'
 
 check "pension haircut not applied" src/calc.js \
-  'const base = potAtDraw(p, yearsToFi, kind) / p.payoutYears * share;' \
-  'const base = potAtDraw(p, yearsToFi, kind) / p.payoutYears;'
+  'const base = potAtDraw(p, yearsToFi, kind) / duration * share;' \
+  'const base = potAtDraw(p, yearsToFi, kind) / duration;'
 
 check "child costs charged for the whole working life" src/calc.js \
   '(date < childCostsEndYear ? 12 * (s.childCosts || 0) : 0)' \
   '12 * (s.childCosts || 0)'
 
-check "part-year deposit valued below principal" src/calc.js \
-  'const annuityFactor = (r, n) => (r === 0 || n <= 1 ? n :' \
-  'const annuityFactor = (r, n) => (r === 0 ? n :'
+check "partial pension contribution omitted" src/calc.js \
+  'const fraction = n - months / 12;' \
+  'const fraction = 0;'
 
 check "haircut replay keeps the haircut" src/calc.js \
-  'pensionBreakdownIn(year, yearsToFi, null, { pots: 1, state: 1 })' \
-  'pensionBreakdownIn(year, yearsToFi, null)'
+  'const shares = full ?' \
+  'const shares = false ?'
 
 check "CoastFIRE target taken from the first person" src/calc.js \
-  'coastToPensionUnlock: coastAt(Math.max(...people.map((p) => p.pensionUnlockYear))),' \
-  'coastToPensionUnlock: coastAt(primary.birthYear + ages.pillarUnlockAge),'
+  'const coastToPensionUnlock = coastAt(Math.max(...people.map(p => p.pensionUnlockYear)));' \
+  'const coastToPensionUnlock = coastAt(people[0].pensionUnlockYear);'
+
+check "real rental income grows with spending" src/calc.js \
+  'return base * (1 + g) ** Math.max(0, Math.floor(from) - fiYear) - rentalNet * duration' \
+  'return (base - rentalNet * duration) * (1 + g) ** Math.max(0, Math.floor(from) - fiYear)'
+
+check "ongoing child expenses omitted from capital floor" src/calc.js \
+  '(recurringExpenses + ongoingHealthAnnual)' \
+  '(discretionaryAnnual + housingRunningAnnual + ongoingHealthAnnual)'
+
+check "later fund income covers earlier spending" src/calc.js \
+  'const end = Math.min(limit, events[event]?.date ?? Infinity);' \
+  'const end = year + 1; boundaries.length = 0;'
+
+check "savings only deposited at year end" src/calc.js \
+  '(Math.floor(t * 12 + 1e-8) + 1) / 12' \
+  'Math.floor(t) + 1'
 
 # ---- rules.js
 check "years after the pots mixes people" src/rules.js \

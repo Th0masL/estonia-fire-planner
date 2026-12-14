@@ -198,7 +198,7 @@ ok(pensionAges(2000).estimateRange !== null, 'future cohort lost its range');
 
   const partner = byId('partner-could-work');
   ok(partner && partner.value ===
-    '~' + eur(netFromGross(12000).net + 12 * RATES.healthInsurance.voluntaryMonthly) + '/year',
+    '~' + eur(netFromGross(12000).net) + '/year',
     `partner value is not the engine's: ${partner?.value}`);
 
   // Numbers in the text move with the rates rather than being typed in.

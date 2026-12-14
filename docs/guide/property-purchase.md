@@ -37,6 +37,13 @@ A fund is not deposit-guaranteed, and settlement does not guarantee cash will
 reach the seller on a particular day. See
 [product risks and access](brokers.md#deposits-and-funds-do-different-jobs).
 
+Check whether you can cover living costs until completion. If the simulator
+reports a gap in month 3, cash and investments fail to cover that month's
+bills before paying for the home. Month 1 is the first month of the projection.
+A separate shortfall at completion means you can reach the purchase date but
+cannot pay all upfront costs and keep the selected reserve. Both checks also
+apply to cash purchases.
+
 ## Estonian mortgage mechanics
 
 [Eesti Pank's housing-loan requirements](https://www.eestipank.ee/en/financial-stability/requirements-housing-loans),
@@ -52,6 +59,13 @@ checked 20 September 2026:
 Banks can exceed the limits for up to 15% of quarterly housing-loan volume.
 That flexibility is not an applicant's entitlement, and meeting a limit is not
 loan approval or proof that the payments suit your FIRE plan.
+
+Leave the collateral valuation blank to use the purchase price. If you saved
+a plan before December 2026, check whether a prefilled €300,000 valuation
+still matches your purchase. Enter other loans and leases once. They reduce
+savings from today and continue into retirement for the remaining months you
+enter. A blank or zero term keeps payments in the budget for the whole plan.
+If you previously included them in general spending, remove that duplicate.
 
 The rules are **not unchanged since 2015**. Eesti Pank
 [changed the stress-rate calculation from 1 April 2024](https://www.eestipank.ee/en/press/eesti-pank-amending-requirements-banks-regulating-issuing-new-housing-loans-26012024):
@@ -87,6 +101,13 @@ A longer term lowers the required payment but increases total interest at the
 same positive rate. Whether investing the payment difference produces greater
 wealth depends on realised returns after costs and taxes, timing and risk.
 It does **not** establish an unchanged FI date or a universally best term.
+
+In the simulator, enter **Change rate after** and **New interest rate** for
+one rate change. For example, 18 means the first 18 payments use the initial
+rate. The next payment uses the remaining principal, new rate and remaining
+term. The affordability check still uses the opening rate and income at purchase.
+Leaving both fields blank keeps the original payment schedule. Future index
+resets and refinancing fees are outside this scenario.
 
 Illustrative €300,000 loan, constant 4% nominal annual rate, monthly annuity
 payments, no fees or overpayments; figures rounded only after calculation:
