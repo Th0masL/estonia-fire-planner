@@ -1,9 +1,9 @@
 // Standalone pension calculator. Answers "what does this job do for my
 // pension?" without needing a full household plan.
 
-import { pillarProjection, netFromGross, pillar1Monthly } from './calc.js';
+import { pillarProjection, pillar1UnitsPerYear } from './calc.js';
 import { RATES, ruleYearStatus } from './rates.js';
-import { eur, pct, pct1 } from './format.js';
+import { MAX_AMOUNT, eur, pct, pct1 } from './format.js';
 import { infoBtn, infoRow, infoNote, bindExplain } from './explain.js';
 
 const $ = (id) => document.getElementById(id);
@@ -31,7 +31,7 @@ function render() {
   for (const id of ['birthYear', 'gross', 'until', 'have2', 'have3', 'p3', 'ret']) {
     const field = $(id);
     const n = field.valueAsNumber;
-    const invalid = !Number.isFinite(n) || field.validity.rangeUnderflow ||
+    const invalid = !Number.isFinite(n) || n > MAX_AMOUNT || field.validity.rangeUnderflow ||
       field.validity.rangeOverflow ||
       ((id === 'birthYear' || id === 'until') && !Number.isInteger(n));
     field.setAttribute('aria-invalid', String(invalid));
@@ -48,6 +48,7 @@ function render() {
   }
   const r = pillarProjection(input);
   const c = r.contributions;
+  const exemption = r.tax.exemption;
 
   // The same salary at each of the three permitted Pillar II rates.
   const rows = RATES.pillar2.employeeRates.map((rate) => {
@@ -63,16 +64,11 @@ function render() {
   // voluntary contract that is real money, and it arrives now rather than at 63.
   // What Pillar II membership costs in state pension: the same career accrues
   // 20% less, because 16% of gross reaches Pillar I rather than 20%.
-  const yearsWorked = Math.max(0, r.yearsWorking + (input.birthYear
-    ? Math.max(0, (input.currentYear - input.birthYear) - 25) : 0));
   const grossAnnual = input.grossMonthly * 12;
-  const pillar1Cost = 12 * (
-    pillar1Monthly({ grossAnnual, futureYears: yearsWorked, serviceYears: yearsWorked,
-      inPillar2: false }) -
-    pillar1Monthly({ grossAnnual, futureYears: yearsWorked, serviceYears: yearsWorked,
-      inPillar2: true }));
+  const pillar1Cost = 12 * RATES.pillar1.yearRateMonthly * r.yearsWorking *
+    (pillar1UnitsPerYear(grossAnnual, false) - pillar1UnitsPerYear(grossAnnual, true));
 
-  const healthMonthly = input.uninsured ? RATES.healthInsurance.voluntaryMonthly : 0;
+  const healthMonthly = input.uninsured && grossAnnual > 0 ? RATES.healthInsurance.voluntaryMonthly : 0;
   const cashPerMonth = r.tax.net / 12 + healthMonthly;
 
   $('out').innerHTML = `
@@ -120,10 +116,10 @@ function render() {
       <tr><th>Pillar II <span class="muted">${pct1(RATES.pillar2.stateRate)} of gross, only while employed</span></th><td><strong>${eur(c.stateMonthly)}/mo</strong></td></tr>
 
       <tr><th><strong>Total going into pensions</strong></th><td><strong>${eur((r.netCostAnnual + c.stateAnnual + c.refund) / 12)}/mo</strong></td></tr>
-      <tr><th>Paying in for</th><td>${r.yearsWorking.toFixed(0)} years, unlocking ${Math.round(r.unlockYear)}</td></tr>
+      <tr><th>Paying in for</th><td>${r.yearsWorking.toFixed(1)} years, projected to ${Math.round(r.unlockYear)}</td></tr>
       ${pillar1Cost > 1 ? `
       <tr class="thead"><th>What membership costs elsewhere</th><td></td></tr>
-      <tr><th>State pension given up ${infoBtn('diverted')} <span class="muted">the state's share is diverted from it, not added to it</span></th><td>−${eur(pillar1Cost / 12)}/mo</td></tr>` : ''}
+      <tr><th>Estimated effect on future Pillar I accrual ${infoBtn('diverted')} <span class="muted">the state's share is diverted from it, not added to it</span></th><td>−${eur(pillar1Cost / 12)}/mo</td></tr>` : ''}
     </table>
     ${infoNote('diverted', `The state's ${pct1(RATES.pillar2.stateRate)} is not additional money. RPKS §13¹(1)
       sends ${pct(0.16)} of your gross into the state pension instead of ${pct(0.20)} once you are a
@@ -140,31 +136,25 @@ function render() {
 
     <p class="hint">${c.pillar3Annual
       ? `Of every ${eur((r.netCostAnnual + c.stateAnnual + c.refund) / 12)} going in, ${eur(r.netCostAnnual / 12)} is yours — the rest is the state's contribution and the tax refund.`
-      : `The state puts ${(c.stateAnnual / (r.netCostAnnual || 1)).toFixed(1)}× your own contribution into
-         the fund, and only while you are employed — but it is moved out of your state pension
-         rather than added on top. Do not net the two: ${eur(c.stateMonthly)}/mo going in now is not
-         the same kind of thing as ${eur(pillar1Cost / 12)}/mo of indexed pension from
-         ${r.unlockAge.toFixed(0)}. The comparison that settles it is the pot above against that
-         income — ${eur(r.total)} of fund, built from money that would otherwise have bought
-         ${eur(pillar1Cost / 12)}/mo for life.`}</p>
+      : `This compares future working years only. Your existing rights and eligibility depend on your official service record.`}</p>
 
     <h3>Take-home on this salary ${infoBtn('takehome')}</h3>
     ${infoNote('takehome', `Estonia's income tax is flat at ${pct(RATES.incomeTax)}, but the first
-      €${(12 * RATES.basicExemptionMonthly).toLocaleString()} a year is exempt for everyone — so the
+      €${(exemption).toLocaleString()} a year is assumed available here — so the
       <em>effective</em> rate rises with the salary and a modest wage keeps far more of itself
       proportionally. Pillar II is listed as a deduction because it leaves your pay packet, though
       unlike tax it is still your money.`)}
     <table class="mini">
       <tr><th>Gross</th><td>${eur(r.tax.gross / 12)}/mo</td></tr>
-      <tr><th>Income tax <span class="muted">after the €${(12 * RATES.basicExemptionMonthly).toLocaleString()} exemption</span></th><td>−${eur(r.tax.incomeTax / 12)}/mo</td></tr>
+      <tr><th>Income tax <span class="muted">after the €${(exemption).toLocaleString()} exemption</span></th><td>−${eur(r.tax.incomeTax / 12)}/mo</td></tr>
       <tr><th>Unemployment insurance + Pillar II</th><td>−${eur((r.tax.unemploymentInsurance + r.tax.pillar2Employee) / 12)}/mo</td></tr>
       <tr><th><strong>Net</strong></th><td><strong>${eur(r.tax.net / 12)}/mo</strong></td></tr>
     </table>
     <p class="hint">${takeHomeShare > 0.9
       ? `At this level almost the whole salary survives — the basic exemption absorbs most of it.
          A high earner keeps about 75% of each additional euro.`
-      : `The basic exemption covers the first €${(12 * RATES.basicExemptionMonthly).toLocaleString()}
-         of gross regardless of what else you earn, which is why lower salaries keep a larger share.`}</p>
+      : `The basic exemption covers the first €${(exemption).toLocaleString()}
+         of taxable income if unused elsewhere, which is why lower salaries keep a larger share.`}</p>
 
     ${(() => {
       // Show what Pillar III could add even when nothing is entered - otherwise
@@ -189,8 +179,8 @@ function render() {
       // Where the salary sits relative to the points at which Pillar III starts
       // to pay. Derived from the rates rather than hard-coded, so a change to
       // the exemption or the deduction share carries through.
-      const ded = RATES.unemploymentInsuranceEmployee + input.pillar2Rate;
-      const exempt = 12 * RATES.basicExemptionMonthly;
+      const ded = (r.tax.unemploymentInsurance > 0 ? RATES.unemploymentInsuranceEmployee : 0) + input.pillar2Rate;
+      const exempt = exemption;
       const noTaxBelow = exempt / (1 - ded) / 12;
       const fullFrom = exempt / (1 - ded - RATES.pillar3.maxShareOfGross) / 12;
       const capBinds = RATES.pillar3.maxAnnual / RATES.pillar3.maxShareOfGross / 12;
@@ -201,7 +191,7 @@ function render() {
       return `
     <h4>When Pillar III starts paying ${infoBtn('bands')}</h4>
     ${infoNote('bands', `The refund is capped by the income tax you actually paid, so on a small
-      salary Pillar III returns little or nothing — it would just be locking money away. These are
+      salary Pillar III returns little or nothing — early withdrawals can still be taxable. These are
       the salary bands where that changes. The row in bold is where this salary falls.`)}
     <table class="mini thresholds">
       <tr class="thead"><th>Gross salary, before tax</th><td>What the refund does</td></tr>
@@ -220,21 +210,18 @@ function render() {
     <p class="hint">${
       refund <= 0
         ? `On this salary there is no income tax left to refund, so Pillar III returns nothing —
-           it would just be locking money away. Contribute in the higher earner's name instead;
-           the allowance cannot be transferred between spouses.`
+           check other taxable income and your withdrawal tax before contributing.`
         : wasted > 1
           ? `The refund is capped by the income tax actually paid, so ${eur(wasted)} of the
              nominal 22% is unusable at this salary.`
-          : `That is a guaranteed ${pct(RATES.pillar3.refundRate)} back on money you were going to
-             save anyway. It is locked until ${r.unlockAge.toFixed(0)}, but taken then it is taxed
-             at 10% rather than 22% — and 0% as a lifetime annuity.`}</p>`;
+          : `Your estimated refund depends on available tax and other deductions. You can withdraw Pillar III at any time. Tax depends on your first contribution date, age, holding period and payout method.`}</p>`;
     })()}
 
     <h3>If the Pillar II rate changed ${infoBtn('rates')}</h3>
     ${infoNote('rates', `You may contribute ${RATES.pillar2.employeeRates.map((r) => pct1(r)).join(', ')}
       of gross, changed by 30 November for the following January. Raising it buys more pension but
       <strong>no extra match</strong> — the state's ${pct(RATES.pillar2.stateRate)} is fixed — and it
-      locks the money until unlock age. Compare against putting the same amount in an investment
+      can affect your options for early exit. Compare against putting the same amount in an investment
       account, which stays reachable.`)}
     <table class="mini">
       <tr><th>Rate</th><td>Pot at ${r.unlockAge.toFixed(0)} · out of pocket</td></tr>
@@ -243,8 +230,7 @@ function render() {
         <td>${eur(alt.total)} · ${eur(alt.netCostAnnual / 12)}/mo</td></tr>`).join('')}
     </table>
     <p class="hint">The state's ${pct(RATES.pillar2.stateRate)} does <em>not</em> rise with your own rate — it is fixed. Raising
-      your contribution buys more pension, but no extra match, and it locks the money until
-      ${r.unlockAge.toFixed(0)}.</p>
+      your contribution buys more pension, but no extra match, and early exit can affect future contributions.</p>
 
     <p class="hint">* Qualifying lifetime or recommended-duration payments can be taxed at
       <strong>0%</strong>; a lump sum is generally taxed at 10%. The displayed monthly amount is

@@ -157,6 +157,8 @@ checks++;
   const now = BASE(); now.assumptions.pensionPolicy = 'ownPots';
   const later = BASE(); later.assumptions.pensionPolicy = 'ownPots';
   later.assumptions.pillarDrawAge = 'statePension';
+  // Ensure retirement actually precedes eligibility in both scenarios.
+  for (const plan of [now, later]) plan.persons[0].assets.cash = 3000000;
   const a = simulate(now).portfolio.pensionAtUnlock;
   const b = simulate(later).portfolio.pensionAtUnlock;
   if (!(b > a)) failures.push(`deferring the pots did not grow them (${fmt(a)} -> ${fmt(b)})`);
@@ -490,9 +492,11 @@ checks++;
   // Same person, two spending levels: the higher one forces a later stop, which
   // must produce a larger pot because contributions run for longer.
   const early = simulate(sanitise({ ...BASE(), assumptions: { realReturn: 0.05, swr: 0.035, pensionPolicy: 'ownPots' } }));
-  const lateInput = tweak('household.spending.other', 1600);
+  const lateInput = tweak('household.spending.other', 1100);
   lateInput.assumptions.pensionPolicy = 'ownPots';
   const late = simulate(sanitise(lateInput));
+  if (!(Number.isFinite(late.timeline.yearsToFi) && late.timeline.yearsToFi > early.timeline.yearsToFi))
+    failures.push('later stop fixture must produce two distinct funded dates');
   if (late.timeline.yearsToFi > early.timeline.yearsToFi &&
       late.portfolio.pensionAtUnlock < early.portfolio.pensionAtUnlock - 1) {
     failures.push('stopping later produced a smaller pension pot');

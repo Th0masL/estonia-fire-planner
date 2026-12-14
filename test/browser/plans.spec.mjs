@@ -7,6 +7,50 @@ import { blankState, exampleState, encodeState, decodeState, STORAGE_KEY } from 
 // before any escaping is tested.
 const hostileName = `P1"><img data-injected src=x onerror=__injected=true>`;
 const plainName = `Person2 Õ 中文 O'Name & "quoted" <text>`;
+test('half a retirement year still shows a full monthly budget', async ({ page }) => {
+  await page.clock.install({ time: new Date('2026-09-20T12:00:00Z') });
+  const plan = blankState();
+  Object.assign(plan.persons[0], { birthYear: 1960, assets: { cash: 500000 }, healthCoveredAfterFi: true });
+  plan.household.spending.other = 1000;
+  Object.assign(plan.assumptions, { bufferYears: .5, pensionPolicy: 'ignore',
+    portfolioEnd: 'drawdown', planToAge: 75 });
+  await page.goto('/simulator.html' + fragment(plan));
+  const cells = page.locator('.schedule tbody tr').first().locator('td');
+  await expect(cells.nth(2)).toHaveText('€1,000');
+  await expect(cells.nth(3)).toHaveText('€1,000');
+});
+
+test('explain extra work past the horizon and net salary assumptions', async ({ page }) => {
+  await page.clock.install({ time: new Date('2026-09-20T12:00:00Z') });
+  const x = blankState();
+  Object.assign(x.persons[0], { birthYear: 1954, healthCoveredAfterFi: true, assets: { cash: 50000 } });
+  x.persons[0].income.netMonthly = 1000;
+  x.household.spending.other = 1000;
+  Object.assign(x.assumptions, { planToAge: 75, bufferYears: 3, portfolioEnd: 'drawdown' });
+  await page.goto('/simulator.html' + fragment(x));
+  await expect(page.locator('#fiBlocker')).toContainText('reaches or passes the end');
+  await expect(page.locator('#netHint0')).toContainText('gross salary');
+  await page.locator('#aBufferYears').fill('0');
+  await expect(page.locator('#fiBlocker')).toHaveCount(0);
+  await expect(page.getByText('Projected accessible portfolio before pension transfers')).toBeAttached();
+  await expect(page.getByText('Needed on the day you stop')).toBeAttached();
+  await expect(page.locator('#headline')).not.toContainText('spent down to nothing');
+});
+
+test('explain an unfunded cash purchase before completion', async ({ page }) => {
+  const x = blankState();
+  x.persons[0].income.netMonthly = 1000;
+  x.household.spending.other = 1000;
+  x.persons[0].assets.cash = 2500;
+  x.persons[0].pauseMonths = 4;
+  x.household.property = { purchase: { price: 100000, deposit: 100000,
+    monthsAway: 12, rate: .04, termYears: 20 } };
+  await page.goto('/simulator.html' + fragment(x));
+  await expect(page.locator('#fiBlocker')).toContainText('month 3');
+  await expect(page.locator('#mortgageEcho')).toBeHidden();
+  await expect(page.locator('#plan')).not.toContainText('— short');
+});
+
 function makePlan(name = hostileName) {
   const plan = exampleState();
   const person = plan.persons[0];
@@ -30,6 +74,67 @@ function makePlan(name = hostileName) {
 }
 const fragment = (plan) => '#d=' + encodeState(plan);
 const saved = (page) => page.evaluate((key) => localStorage.getItem(key), STORAGE_KEY);
+
+test('one salary can fund either partner with a fixed monthly target', async ({ page }) => {
+  const x = blankState();
+  x.persons[0].income.netMonthly = 5000;
+  x.persons[0].assets.cash = 1200000;
+  x.household.spending.other = 2500;
+  await page.goto('/simulator.html' + fragment(x));
+  await page.click('#addPerson');
+  await expect(page.locator('#alloc')).toBeVisible();
+  await page.selectOption('#allocMode', '1');
+  await page.fill('#allocAmount', '500');
+  await page.locator('#allocAmount').blur();
+  await expect(page.locator('#allocPreview')).toContainText('You €2,000 · Partner €500');
+  await expect(page.getByText('Up to €500/month', { exact: false })).toBeVisible();
+  await page.reload();
+  await expect(page.locator('#allocMode')).toHaveValue('1');
+  await expect(page.locator('#allocAmount')).toHaveValue('500');
+  await page.selectOption('#allocMode', '0');
+  await expect(page.locator('#allocPreview')).toContainText('You €500 · Partner €2,000');
+  await page.fill('#sOther', '4700');
+  await expect(page.locator('#allocPreview')).toContainText('You €300 · Partner €0');
+  await page.selectOption('#allocMode', 'percent');
+  await expect(page.locator('#allocPreview')).toContainText('You €150 · Partner €150');
+  await expect(page.locator('#allocAmount')).toBeHidden();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
+});
+
+test('couple overview, shortfall, investment options and repricing survive reload', async ({ page }) => {
+  const x = blankState();
+  x.persons[0].income.netMonthly = 5000;
+  x.persons[0].assets.cash = 1600000;
+  x.household.spending.other = 2500;
+  x.assumptions.bufferYears = 3;
+  await page.goto('/simulator.html' + fragment(x));
+  await page.click('#addPerson');
+  await page.selectOption('#allocMode', '1');
+  await page.fill('#allocAmount', '500');
+  const person = page.locator('#people .person').first();
+  await person.locator('summary').first().click();
+  for (const [key, value] of Object.entries({ pauseAfterMonths: 6, pauseMonths: 3,
+    accountReturn: 4.25, brokerageReturn: 3.75, managementFee: .2, monthlyFee: 4 }))
+    await person.locator(`[data-k="${key}"]`).fill(String(value));
+  await page.check('#buying');
+  for (const [id, value] of Object.entries({ hResetMonths: 18, hResetRate: 6, hEquity: 40 }))
+    await page.fill('#' + id, String(value));
+  await page.locator('#hEquity').blur();
+  await expect(page.locator('#allocWarning')).toContainText('month 7');
+  await page.reload();
+  const plan = JSON.parse(await saved(page));
+  expect(plan.persons[0]).toMatchObject({ accountReturn: .0425, brokerageReturn: .0375,
+    pauseAfterMonths: 6, pauseMonths: 3, managementFee: .002, monthlyFee: 4 });
+  expect(plan.household.property.purchase).toMatchObject({ resetRate: .06, resetMonths: 18, equityShare: .4 });
+  await expect(page.locator('#mortgageEcho')).toContainText('After 18 payments');
+  await expect(page.getByRole('region', { name: 'Household overview' })).toContainText('Ownership at FI');
+  await page.getByText('Projected net worth through FI', { exact: true }).click();
+  await expect(page.getByRole('region', { name: 'Projected net worth through FI' })).toContainText('At FI');
+  await expect(page.getByText('2018–2023 real returns at retirement')).toBeVisible();
+  await page.selectOption('#aPensionPolicy', 'all');
+  await expect(page.getByRole('region', { name: 'Household overview' })).toContainText('Pillar I counted per month');
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
+});
 
 test('FI estimates and stress explanations disclose search and forecast limits', async ({ page }, testInfo) => {
   await page.emulateMedia({ reducedMotion: 'reduce' });
@@ -110,7 +215,7 @@ test('funded retirement remains visible without income or positive savings', asy
   await expect(page.locator('body')).toContainText('The modeled assets still support the displayed FI date.');
   await expect(page.locator('body')).not.toContainText('no FI date to compute');
   await expect(page.locator('#plan')).toContainText('Configured earnings and pension contributions continue');
-  await expect(page.locator('#plan')).toContainText('A pay cut or career break needs a separate scenario.');
+  await expect(page.locator('#plan')).toContainText('Configured salary breaks still apply.');
 });
 
 test('legacy annuity plans require fund duration and never use insurer quotes', async ({ page }) => {
@@ -382,4 +487,42 @@ test('lifestyle spending growth does not increase fixed mortgage payments', asyn
   await expect(secondYear.locator('td').nth(3)).toHaveText('€2,020');
   await page.locator('#aInflation').fill('10');
   await expect(secondYear.locator('td').nth(3)).toHaveText('€1,929');
+});
+
+test('home funding distinguishes arithmetic noise from a one-cent gap', async ({page}) => {
+  await page.clock.install({ time: new Date('2026-09-20T12:00:00Z') });
+  const x = blankState();
+  x.persons[0].income.netMonthly = 2500;
+  Object.assign(x.persons[0], { birthYear: 1990, healthCoveredAfterFi: true });
+  x.household.spending.other = 1000;
+  x.household.property = { purchase: { price: 100000, deposit: 18000, monthsAway: 12, termYears: 30, rate: .04 } };
+  Object.assign(x.assumptions, { cashRealReturn: 0, realReturn: 0, inflation: 0, transactionCostRate: 0,
+    emergencyFundMonths: 0, portfolioEnd: 'drawdown', planToAge: 75, bufferYears: 0, spendingGrowth: 0 });
+  await page.goto('/simulator.html' + fragment(x));
+  await expect(page.locator('#headline')).toContainText('Projected accessible funds at completion');
+  await expect(page.locator('#headline')).not.toContainText('purchase unfunded');
+  await expect(page.locator('#plan')).not.toContainText('€0 short');
+  await page.fill('#hDeposit', '18000.01');
+  await expect(page.locator('#plan')).toContainText('€0.01 short');
+  await expect(page.locator('#headline')).toContainText('€0.01');
+});
+
+test('purchase percentages explain small breaches and missing income', async ({page}) => {
+  const x = blankState();
+  x.persons[0].income.netMonthly = 1018;
+  x.persons[0].assets.cash = 40000;
+  x.household.spending.other = 1000;
+  x.household.property = { purchase: { price: 100000, deposit: 14900, monthsAway: 0, termYears: 30, rate: .04 } };
+  Object.assign(x.assumptions, { transactionCostRate: .015, emergencyFundMonths: 0 });
+  await page.goto('/simulator.html' + fragment(x));
+  const result = page.locator('#headline');
+  await expect(result).toContainText('1.5% of the price');
+  await expect(result).toContainText('Deposit, plus 1.5%');
+  for (const percent of ['85.1%', '50.12%']) {
+    await expect(result).toContainText(percent);
+    await expect(page.locator('#plan')).toContainText(percent);
+  }
+  await page.fill('[data-k="income.netMonthly"]', '0');
+  await expect(result).toContainText('DSTI unavailable');
+  await expect(page.locator('#plan')).toContainText('No positive net income');
 });

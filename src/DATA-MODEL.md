@@ -12,7 +12,14 @@ It lives in `state.js`, which owns the defaults, the share-link codec and
 `sanitise()`. That module is the **trust boundary**: a share link is a string a
 stranger can edit and an exported file is a file anyone can hand-edit, so
 nothing reaches the engine before `sanitise()` has repaired it. It is covered by
-`test/roundtrip.mjs`.
+`test/roundtrip.mjs` and `test/robustness.mjs`.
+
+`readPlan()` checks the structure of file, link and stored plans before applying
+defaults. It requires spending, income, assets, birth year and core assumptions.
+The form, export and share link use the same normalized values. Planning ages
+round up to a whole year and birth years round to the nearest year. Monetary
+inputs above `2^46 - 1` euros in absolute value exceed the supported range.
+This input limit does not guarantee cent accuracy over a long projection.
 
 ```jsonc
 {
@@ -40,7 +47,8 @@ nothing reaches the engine before `sanitise()` has repaired it. It is covered by
         "movingCosts": 8000,         // removals and furnishing, one-off
         "monthsAway": 12,
         "collateralValue": 260000,
-        "otherDebtMonthly": 0,
+        "otherDebtMonthly": 0,  // payments also reduce available household cash
+        "otherDebtMonths": 0,   // months remaining from today, zero or absent means ongoing
         "paidBy": "proportional"      // or a person index
       }
     }
@@ -104,9 +112,26 @@ nothing reaches the engine before `sanitise()` has repaired it. It is covered by
 **Income is pooled, spending is shared.** There is one household FI target and
 one FI *date*; people reach it at whatever age they happen to be.
 
-**`allocationShare` governs future savings only.** Existing assets stay with
-whoever holds them. To change who owns existing money, move it between people in
+**New savings.** Percentage mode uses each person's `allocationShare`.
+For two people, optional `household.fixedSavingFor` (0 or 1) selects a person
+to receive up to `household.fixedSavingMonthly` in real euros per month.
+The other person gets any remainder. Recalculate with each change in surplus,
+prorate partial months and keep each person's investment destination. No
+internal transfer changes income, pension accrual or deficit funding. Removing
+a person clears the fixed target. Older plans default to percentage mode.
+
+Existing assets stay with whoever holds them. To change who owns existing money, move it between people in
 the inputs — the model will not redistribute it.
+
+**Optional person scenarios.** `pauseAfterMonths` and `pauseMonths` define
+a salary gap measured from projection start. Salary, estimated service and
+pension contributions pause. Other income and insurance continue. The annual
+rates `accountReturn` and `brokerageReturn` override accessible returns only.
+`managementFee` multiplies each annual investment growth factor by one minus
+the fee, including under stress. `monthlyFee` comes from each positive allocation,
+prorated for partial months, before depositing the remainder. The fixed target
+is net of this fee. No fee is charged on pension receipts or withdrawals.
+Missing options retain the household rates and zero additional costs.
 
 **Accessible assets and pensions are separate streams.** Cash and the
 gross value of `investmentAccount` accumulate toward the bridge; withdrawals
@@ -134,7 +159,7 @@ Reference: [Tervisekassa insured equivalents](https://tervisekassa.ee/en/people/
 checked 19 September 2026. An entered date is a user confirmation, not a verified
 legal entitlement; temporary routes need review before being treated as ongoing.
 
-**`pensionPolicy` changes what the FI number *means*.** Under `"ignore"` it is
+**`portfolioEnd` sets the target.** In perpetual mode it is
 the selected SWR capital-floor heuristic. It is tested through `planToAge` and
 must not be described as a guarantee of lasting forever. In drawdown mode it is
 whatever the portfolio must be **on the day work stops**, because the balance is
@@ -150,8 +175,26 @@ drawdown simulation inside, rather than computing a target and then a date.
 **Pillar II and Pillar III have separate legal dates.** Pillar II opens at state
 pension age −5. Pillar III also depends on the first-contribution year and the
 five-year holding period, with grandfathering for holdings acquired by 2020.
-`pillarDrawAge` decides whether each pot starts at its legal date or is deferred
-until at least state pension age.
+Each fund starts at the later of FI and the selected qualifying date. The optional
+`pillar3PayoutYears` overrides the shared `fundPensionYears` duration and
+works even if the shared duration is blank. The planner excludes only the
+fund missing its duration. A fund with no projected balance needs no duration.
+Enter whole years from 1 to 60 or leave the field blank. Invalid durations
+block loading or saving the plan. These input limits do not establish eligibility.
+Use the remaining balance and duration for an existing payout.
+
+Leave unknown pension units, Estonian service years and the first Pillar III
+contribution year blank. A recorded zero is different from an unknown value.
+Invalid pension units, service years or contribution years block loading and
+saving. The first contribution year must be a whole calendar year.
+
+The capital floor applies from the opening date. Each eligible annual net state
+pension is divided by the SWR and discounted back to the check date at that
+rate for the years until receipt. This planning convention gives zero credit
+for missing entitlement or zero trust. The cash-flow test separately checks
+each year's actual payments. Salary uses the opening year's payroll assumptions.
+Mid-year eligibility changes and simultaneous salary and pension tax require
+a personal payroll estimate.
 
 **Everything is in real terms.** `realReturn` is net of inflation, so every
 figure the tool shows is in today's money. Fixed nominal flows need explicit
@@ -199,9 +242,8 @@ trust. Existing accessible assets are not reallocated. An ignored pension or 0%
 trust contributes zero capital. Quotes from the removed annuity mode stay unused.
 
 The solver, schedule, coast and stress calculations share dated receipt events.
-Years containing receipts split at those dates; annual net spending is spread
-uniformly across those subperiods, an approximation rather than monthly cash-flow
-precision. Receipt cannot repair a prior shortfall. Schedule fields `lumpGross`,
+Retirement spending is withdrawn monthly. A receipt within a month splits
+the month into prorated periods. A receipt cannot repair a prior shortfall. Schedule fields `lumpGross`,
 `lumpTax` and `lumpNet` are annual totals (the latter is counted after trust), not
 monthly income. Opening accessible assets exclude that year's receipts, so
 closing = opening + counted receipts − spending withdrawals − investment-account
@@ -221,6 +263,12 @@ authoritative for the accrued amount; `yearsWorkedEstonia` is a separate explici
 input for statutory eligibility. One is never inferred from the other. EU/EEA
 service may establish entitlement, but the simulator excludes the amount where
 an official cross-border pro-rata calculation is required.
+
+The early state pension request applies only when counting all pillars. Switching
+to funded pensions alone retains the request for later but uses standard pension
+age for deferred withdrawals. The planner checks each person's service separately.
+The monthly comparison assumes continued work until standard pension age, with
+payments starting then and the pension-age tax allowance applied.
 
 **Pillar I is reported net, Pillars II and III gross.** A qualifying fund pension is 0%-taxed
 so gross and net are the same thing; the state pension is ordinary taxable
@@ -301,11 +349,23 @@ spendable capital plus protected reserve. Emergency events are not simulated.
 
 ### Timing, returns and stress
 
-Retain the current annual convention: the period's required withdrawal happens
-before the period's return. Prorate the first partial year using its actual
-duration. This is an approximation, not monthly transaction accounting.
+Withdraw the net spending gap at the start of each month or partial month.
+Apply spending growth at calendar-year boundaries to living expenses and health
+cover. Rental income and ongoing other debt stay flat in real terms. Child costs
+with no end date count in the capital floor. Surplus pension income in one
+period cannot cover another period. The schedule sums these flows by year.
 Apply the relevant return to each remaining bucket. Stop on an unfunded
 withdrawal; do not let later returns repair a negative opening balance.
+
+The day-one crash search stops at 95%. The results label this limit only when
+the plan survives that exact shock. Smaller tolerances display rounded down
+to the nearest tenth of a percentage point.
+
+The pension comparison replays the same retirement date and starting balances
+at full payment for the selected pension sources. `haircutBuffer` holds the
+total closing balance of that replay. `pensionBalanceDifference` subtracts
+the ordinary schedule's closing balance so existing savings are not counted
+as a gain from higher pension payments.
 
 An immediate market crash and bad investment-return years affect accessible
 investments and counted Pillar II/III funds together, not cash. Cash retains its
@@ -316,10 +376,12 @@ has the same asset allocation. No insurer contract is modeled.
 Pension amounts are adjusted relative to the normal projection by
 `(1 - crash) * ((1 + stressedReturn) / (1 + normalReturn))^exposedDuration`.
 Duration is the overlap between FI, the pension valuation/receipt date, and the
-opening stressed calendar periods. The first period may be fractional, consistent
-with accessible-portfolio stress timing. After stressed periods end, normal growth
+stress periods measured from the retirement date. Each period spans 12 months.
+If an anniversary falls within a month, compound the two rates for their
+respective fractions without taking another withdrawal. Only complete historical
+windows are shown. The whole-plan check includes any final partial year. After stressed periods end, normal growth
 resumes from the reduced value; the loss is not reset at pension unlock.
-Fund payments use their existing annual valuation convention and remain finite.
+Fund payments use the value at the start of each monthly or partial period and remain finite.
 Lump-sum gross capital is shocked before calculating its tax and trusted net
 receipt; no additional pension shock applies after transfer. Invested proceeds
 then earn the accessible portfolio's scenario return, while cash proceeds do not.
@@ -410,13 +472,10 @@ Purchase timing, fractional years and investment growth are retained in both
 stages. This changes projections for households working beyond mortgage payoff.
 Accumulation deficits are withdrawn from pooled cash first, then investments,
 proportionally to ownership within each bucket. They are not negative investment
-contributions. Returns accrue before each annual withdrawal; a final partial year
-uses fractional compounding and a prorated deficit. Positive savings are paid
-in at the end of each year, split by allocation share; a partial year pays in
-its prorated amount at the end of that part, so it is worth exactly its
-principal (never less, as the continuous formula made it). The same convention
-applies to pension contributions. These are annualized timing
-approximations, not monthly liquidity forecasts. The retirement-only reserve is
+contributions. While working, returns accrue before month-end savings or
+deficits. Savings are split by allocation share. A partial month pays in its
+prorated amount at the end of that period. Pension contributions follow the same
+convention. The retirement-only reserve is
 not protected during accumulation. An unfunded expense makes later stop dates
 infeasible even if subsequent savings could replenish assets; no borrowing is
 assumed. The working-year surplus is dated like retirement spending: rent
@@ -443,14 +502,16 @@ the reported `age` is the first person's, like every headline age. Calendar-year
 the exact payoff boundary remain active. Unfunded accumulation, an unfunded
 house purchase, or a target at/beyond the planning horizon excludes the milestone.
 Zero surplus alone does not exclude it. Coast dates use a three-month grid;
-pay cuts and career breaks require separately configured scenarios.
+the configured salary break also applies to the CoastFIRE calculation.
 
 Mortgage inputs (price, deposit, collateral and resulting loan/payment) are in
 today's purchasing power at the planned completion date. They are not nominal
 contract quotes. For a delayed purchase, the model implicitly scales the nominal
 price and loan with inflation until completion, keeping the real purchase cost
-unchanged. It then fixes the nominal payment for the whole loan term; no rate
-repricing, refinancing or property-specific price growth is modeled.
+unchanged. An optional `resetMonths` and `resetRate` pair recalculates the
+nominal payment once after that many monthly instalments. It uses outstanding
+principal and the original payoff date. Other resets and refinancing are excluded.
+The optional first owner's `equityShare` affects the couple's wealth table only.
 
 For completion at year `c`, the annual real payment in calendar year `y` is
 `12 * mortgage.monthly / (1 + inflation)^max(0, y - c)`, prorated to the active

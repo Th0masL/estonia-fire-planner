@@ -27,19 +27,21 @@ Object.assign(plan.assumptions, { realReturn: 0, cashRealReturn: 0,
   pensionPolicy: 'ownPots', portfolioEnd: 'drawdown', planToAge: 80,
   bufferYears: 0, spendingGrowth: 0, potsCountedShare: 1 });
 // The working path exhausts 50k cash after 50/6 years, before the 25-year
-// horizon. Nevertheless retiring at year 4 works: 26k remains, funding two
-// full years at 12k plus 2k in the first pension year. That year pays
-// 400k / 30 × .75 = 10k; subsequent pension years cover all 12k spending.
+// horizon. The 2029 age of 65y4m plus seven 1.5-month increments
+// gives access in 2032 + 2.5/12. Each working year saves 6k of
+// retirement spending. Cover every month until the first payment.
+const firstPayment = 400000 / 30 * 9.5 / 12;
+const stop = ((6 + 2.5 / 12) * 12000 - 50000) / 6000;
 let result = simulate(plan);
-assert.ok(Math.abs(result.timeline.yearsToFi - 4) < 1e-6);
+assert.ok(Math.abs(result.timeline.yearsToFi - stop) < 1e-6);
 assert.ok(result.schedule.every((row) => row.shortfall <= 1e-6));
-assert.equal(result.schedule.find((row) => row.year === 2032).fromPots, 10000);
+assert.ok(Math.abs(result.schedule.find(row => row.year === 2032).fromPots - firstPayment) < 1e-6);
 // A fractional boundary: an extra 1,500 cash advances retirement by 0.25
 // years because each working year costs 6k instead of retirement's 12k.
 plan.persons[0].assets.cash = 51500;
-assert.ok(Math.abs(simulate(plan).timeline.yearsToFi - 3.75) < 1e-6);
+assert.ok(Math.abs(simulate(plan).timeline.yearsToFi - (stop - .25)) < 1e-6);
 plan.assumptions.bufferYears = 1;
-assert.ok(Math.abs(simulate(plan).timeline.yearsToFi - 4.75) < 1e-6);
+assert.ok(Math.abs(simulate(plan).timeline.yearsToFi - (stop + .75)) < 1e-6);
 plan.assumptions.bufferYears = 10;
 assert.equal(simulate(plan).timeline.yearsToFi, Infinity); // Later is not always safer.
 plan.assumptions.bufferYears = 0;

@@ -87,4 +87,55 @@ for (const mode of ['perpetual', 'drawdown']) {
     }
   }
 }
-console.log('Pension service and final early-pension boundary checks passed');
+
+// A hidden early claim must not advance deferred fund payments.
+{
+  const x = exampleState();
+  x.currentYear = 2026;
+  x.household.spending = { other: 1000 };
+  const p = x.persons[0];
+  Object.assign(p, { name: 'Person1', birthYear: 1966, yearsWorkedEstonia: 40, pillar1Units: 30,
+    fundPensionYears: 20, healthCoveredAfterFi: true, assets: { cash: 400000, pillar2: 120000 } });
+  p.income.grossMonthly = 0;
+  Object.assign(x.assumptions, { realReturn: 0, cashRealReturn: 0, spendingGrowth: 0,
+    potsCountedShare: 1, stateCountedShare: 1, bufferYears: 0, planToAge: 75,
+    portfolioEnd: 'drawdown', pillarDrawAge: 'statePension' });
+  for (const policy of ['ownPots', 'ignore']) {
+    x.assumptions.pensionPolicy = policy;
+    x.assumptions.statePensionEarlyYears = 0;
+    const standard = simulate(x);
+    x.assumptions.statePensionEarlyYears = 5;
+    const hidden = simulate(x);
+    assert.equal(hidden.fi.statePensionEarlyRequested, 0);
+    assert.equal(hidden.fi.number, standard.fi.number);
+    assert.deepEqual(hidden.schedule, standard.schedule);
+    assert.equal(hidden.persons[0].pillar2DrawYear, hidden.persons[0].statePensionStandardYear);
+    if (policy === 'ownPots') assert.equal(Math.round(hidden.fi.number), 123500);
+  }
+
+  x.assumptions.pensionPolicy = 'all';
+  p.birthYear = 1968;
+  p.income.grossMonthly = 3500;
+  const early = simulate(x).persons[0];
+  x.assumptions.statePensionEarlyYears = 0;
+  const standard = simulate(x).persons[0];
+  assert.equal(early.statePensionEarlyYears, 5);
+  assert.ok(early.statePensionIncome < standard.statePensionIncome);
+  assert.equal(early.statePensionIfWorkedOn, standard.statePensionIfWorkedOn);
+  assert.equal(Math.round(early.statePensionIfWorkedOn / 12), 796);
+
+  x.assumptions.statePensionEarlyYears = 5;
+  x.persons.push({ ...structuredClone(p), name: 'Person2', yearsWorkedEstonia: 15 });
+  for (const [service, allowed] of [[15, 0], [25, 2], [null, 0], [40, 5]]) {
+    x.persons[1].yearsWorkedEstonia = service;
+    const r = simulate(x);
+    assert.deepEqual(r.persons.map(person => person.statePensionEarlyYears), [5, allowed]);
+    assert.equal(r.fi.statePensionEarlyAllowed, allowed);
+    const warnings = actionPlan(r, x).filter(f => f.id.startsWith('early-pension-service'));
+    assert.deepEqual(warnings.map(f => f.id), allowed === 5 ? [] : ['early-pension-service-1']);
+    if (warnings.length) assert.match(warnings[0].title, /^Person2:/);
+  }
+  for (const person of x.persons) person.yearsWorkedEstonia = 15;
+  assert.equal(actionPlan(simulate(x), x).filter(f => f.id.startsWith('early-pension-service')).length, 2);
+}
+console.log('Pension service, policy switching, standard-age comparison and individual eligibility checks passed');

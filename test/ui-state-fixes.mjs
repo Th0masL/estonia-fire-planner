@@ -50,9 +50,18 @@ for (const [key, [lo, hi]] of Object.entries(BOUNDS)) {
     const s = exampleState();
     where(s)[field] = value;
     const clean = sanitise(s);
+    if (key === 'fundPensionYears' && (label !== 'inside' || !Number.isInteger(value))) {
+      ok(clean === null, `Invalid or fractional duration ${value} rejected`);
+      continue;
+    }
+    if (['pillar1Units', 'serviceYears', 'pillar3FirstContributionYear'].includes(key) && label !== 'inside') {
+      ok(clean === null, `Invalid ${key} rejected`);
+      continue;
+    }
     const got = where(clean)[field];
     const want = IGNORED_OUTSIDE.has(key) && label !== 'inside' ? null
-      : key === 'statePensionEarlyYears' ? Math.round(expected) : expected;
+      : key === 'planToAge' ? Math.ceil(expected)
+      : ['birthYear', 'statePensionEarlyYears'].includes(key) ? Math.round(expected) : expected;
     ok(got === want, `${key}: a value ${label} the range is loaded as ${want}`, String(got));
   }
 }

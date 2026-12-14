@@ -96,7 +96,7 @@ for (const people of [1, 2]) {
 
 // Independent re-simulation of the drawdown, written from the description of
 // what the model claims rather than by calling into its solver. If the engine
-// says a household can stop in year N, walking the money forward year by year
+// says a household can stop in year N, walking the money forward month by month
 // must not run it dry before the plan ends.
 function survivesIndependently(input, r) {
   const a = { ...DEFAULTS, ...input.assumptions };
@@ -104,34 +104,30 @@ function survivesIndependently(input, r) {
   const cy = r.currentYear;
   const fiYear = cy + y;
   const end = cy + Math.max(...r.persons.map((p) => a.planToAge - p.ageNow));
-  const fund = true;
   const first = r.schedule[0];
   if (!first) return false;
   let cash = first.openingCash * r.fi.number / first.opening;
   let investments = r.fi.number - cash;
   const reserve = a.retirementCashReserve || 0;
-  for (let year = Math.floor(fiYear); year < end; year++) {
-    const duration = year + 1 - Math.max(year, fiYear);
+  for (let m = Math.floor(fiYear * 12); m < end * 12; m++) {
+    const year = Math.max(fiYear, m / 12), to = (m + 1) / 12;
+    const duration = to - year;
     let income = 0;
     for (const p of r.persons) {
-      if (fund && p.payoutYears) {
-        for (const [draw, pot] of [
-          [p.pillar2DrawYear, p.pillar2AtDraw], [p.pillar3DrawYear, p.pillar3AtDraw],
+      if (a.pensionPolicy !== 'ignore') {
+        for (const [draw, pot, term] of [
+          [p.pillar2DrawYear, p.pillar2AtDraw, p.payoutYears], [p.pillar3DrawYear, p.pillar3AtDraw, p.pillar3Duration],
         ]) {
-          if (draw != null && year + 1 > draw && year < draw + p.payoutYears) {
-            const active = Math.max(0, Math.min(year + 1, draw + p.payoutYears) -
+          if (term != null && draw != null && to > draw && year < draw + term) {
+            const active = Math.max(0, Math.min(to, draw + term) -
               Math.max(year, fiYear, draw));
-            income += (pot / p.payoutYears) * active *
+            income += (pot / term) * active *
               (1 + a.realReturn) ** Math.max(0, year - draw);
           }
         }
-      } else if (!fund && year + 1 > p.pillarDrawYear && year < p.pillarIncomeEndYear) {
-        const active = Math.max(0, year + 1 - Math.max(year, fiYear, p.pillarDrawYear));
-        income += p.pensionIncome * active /
-          (1 + a.inflation) ** Math.max(0, year - p.pillarDrawYear);
       }
-      if (a.pensionPolicy === 'all' && year + 1 > p.statePensionYear) {
-        const active = Math.max(0, year + 1 - Math.max(year, fiYear, p.statePensionYear));
+      if (a.pensionPolicy === 'all' && to > p.statePensionYear) {
+        const active = Math.max(0, to - Math.max(year, fiYear, p.statePensionYear));
         income += p.statePensionIncome * active;
       }
     }
@@ -142,7 +138,7 @@ function survivesIndependently(input, r) {
       }
     }
     const need = (r.spending.perpetual + health) * duration *
-      (1 + (a.spendingGrowth || 0)) ** Math.max(0, year - fiYear);
+      (1 + (a.spendingGrowth || 0)) ** Math.max(0, Math.floor(year) - fiYear);
     const refill = Math.max(0, reserve - cash);
     cash += refill;
     investments -= refill;
@@ -163,9 +159,11 @@ function survivesIndependently(input, r) {
 
 // --- the invariants ---------------------------------------------------------
 
+let solvent = 0;
 for (const [i, input] of CASES.entries()) {
   const tag = `case ${i} [${input.label}]`;
   const r = simulate(input);
+  if (Number.isFinite(r.timeline.yearsToFi)) solvent++;
   const P = r.persons;
 
   // 1. Ownership must add up. (Bug: the house money was counted twice, so the
@@ -300,24 +298,29 @@ for (const [i, input] of CASES.entries()) {
     const yrsToUnlock = p.pensionUnlockYear - r.currentYear;
     if (Number.isFinite(r.timeline.yearsToFi) && r.timeline.yearsToFi < yrsToUnlock - 1 &&
         p.grossAnnual > 0) {
-      // Spending so high that FI never arrives, which pins contributions to the
-      // unlock date and gives the largest pot the person could reach. Inflate
-      // `other`, not `housing`: a house purchase replaces housing with the
-      // mortgage, so housing has no effect on spending after the move.
-      const workingOn = simulate({
-        ...input,
-        household: { ...input.household, spending: { ...input.household.spending, other: 1e6 } },
-      });
-      const same = workingOn.persons.find((q) => q.name === p.name);
-      ok(p.pensionAtUnlock <= same.pensionAtUnlock + 1,
-         `${tag}: ${p.name} stopping early cannot grow the pension pot`);
+      // Compare with uninterrupted saving through each actual draw date.
+      // Sum contributions independently, including fractional years.
+      for (const kind of ['pillar2', 'pillar3']) {
+        const draw = p[kind + 'DrawYear'];
+        if (draw == null) continue;
+        const years = draw - r.currentYear;
+        const rate = r.assumptions.realReturn;
+        const payment = kind === 'pillar2' ? p.grossAnnual * .06 : p.pillar3Annual;
+        let ceiling = p.assets[kind] * (1 + rate) ** years;
+        const months = Math.floor(years * 12);
+        for (let k = 1; k <= months; k++)
+          ceiling += payment / 12 * (1 + rate) ** (years - k / 12);
+        ceiling += payment * (years - months / 12);
+        ok(p[kind + 'AtDraw'] <= ceiling + 1,
+           `${tag}: ${p.name} stopping early cannot grow ${kind} at the same date`);
+      }
     }
   }
 
   // 16. Deferring the pots to state pension age leaves them invested for longer,
   //     so the pot must be bigger and the wait must be longer. Never the reverse.
   if (r.fi.bridging) {
-    const deferred = simulate({
+    const deferred = input.assumptions.pillarDrawAge === 'statePension' ? r : simulate({
       ...input,
       assumptions: { ...input.assumptions, pillarDrawAge: 'statePension' },
     });
@@ -328,8 +331,9 @@ for (const [i, input] of CASES.entries()) {
          `${Math.round(p.pensionAtUnlock)} -> ${Math.round(d.pensionAtUnlock)}`);
       ok(d.pillarDrawYear >= p.pillarDrawYear,
          `${tag}: ${p.name} deferring cannot bring the pots forward`);
-      ok(d.pillarDrawYear <= d.statePensionYear + 0.01,
-         `${tag}: ${p.name} deferred draw never passes state pension age`);
+      close(d.pillarDrawYear, Math.max(d.statePensionYear, d.pillar3LegalYear ?? 0,
+        Number.isFinite(deferred.timeline.fiYear) ? deferred.timeline.fiYear : 0), 0.01,
+        `${tag}: ${p.name} deferred draw follows eligibility and work cessation`);
     }
   }
 
@@ -339,11 +343,11 @@ for (const [i, input] of CASES.entries()) {
   //     to still be there. Covered by check 12's independent walk, but assert
   //     the mechanism directly too.
   if (r.fi.bridging) {
-    const fund = simulate({
+    const fund = input.assumptions.pillarPayout === 'fundPension' ? r : simulate({
       ...input,
       assumptions: { ...input.assumptions, pillarPayout: 'fundPension' },
     });
-    const life = simulate({
+    const life = input.assumptions.pillarPayout === 'annuity' ? r : simulate({
       ...input,
       assumptions: { ...input.assumptions, pillarPayout: 'annuity' },
     });
@@ -402,7 +406,7 @@ for (const [i, input] of CASES.entries()) {
          `${Math.round(covered)} vs ${Math.round(row.need)}`);
       ok(row.fromPortfolio >= -0.01, `${tag}: ${row.year} the portfolio never contributes negatively`);
       // The portfolio only makes up what the pensions do not.
-      close(row.fromPortfolio, Math.max(0, row.need - row.fromPots - row.fromState), 0.01,
+      close(row.fromPortfolio, Math.max(0, row.need - row.fromPots - row.fromState + row.unusedPension), 0.01,
             `${tag}: ${row.year} the portfolio covers exactly the shortfall`);
       // And the balance must roll forward the way it claims to.
       close(row.opening, balance, 1, `${tag}: ${row.year} opening balance follows the previous close`);
@@ -416,14 +420,12 @@ for (const [i, input] of CASES.entries()) {
     // Pension income may only appear inside its own window.
     for (const row of r.schedule) {
       if (row.fromPots > 0.5) {
-        ok(r.persons.some((p) =>
-          (row.year >= p.pillar2DrawYear && row.year < p.pillar2DrawYear + (p.payoutYears || Infinity)) ||
-          (p.pillar3DrawYear != null && row.year >= p.pillar3DrawYear &&
-            row.year < p.pillar3DrawYear + (p.payoutYears || Infinity))),
+        ok(r.persons.some(p => p.fundPayments.some(f =>
+          row.year + 1 > f.start && row.year < f.end && f.annual > 0)),
            `${tag}: ${row.year} pot income only inside its payout window`);
       }
       if (row.fromState > 0.5) {
-        ok(r.fi.policy === 'all' && r.persons.some((p) => row.year >= p.statePensionYear),
+        ok(r.fi.policy === 'all' && r.persons.some((p) => row.year + 1 > p.statePensionYear),
            `${tag}: ${row.year} state pension only from state pension age`);
       }
     }
@@ -445,7 +447,6 @@ for (const [i, input] of CASES.entries()) {
 
 // A suite that only ever exercises the "no FI date" path proves very little, so
 // the split is reported rather than assumed.
-const solvent = CASES.filter((c) => Number.isFinite(simulate(c).timeline.yearsToFi)).length;
 console.log(`\n${CASES.length} households (${solvent} reaching FI), ${checks} invariant checks`);
 if (solvent === 0 || solvent === CASES.length) {
   console.log('\nFAILED: the fixtures only cover one path — they must include both');

@@ -5,7 +5,7 @@ const near = (a, b) => assert.ok(Math.abs(a - b) < 1e-6, `${a} vs ${b}`);
 const stress = { badYears: 1, badReturn: -.1, crash: .2 };
 near(pensionStressFactor(2026.5, 2026.5, .05, stress), .8);
 near(pensionStressFactor(2026.5, 2026.75, .05, stress), .8 * (.9 / 1.05) ** .25);
-near(pensionStressFactor(2026.5, 2030, .05, stress), .8 * (.9 / 1.05) ** .5);
+near(pensionStressFactor(2026.5, 2030, .05, stress), .8 * (.9 / 1.05) ** 1);
 near(pensionStressFactor(2026.5, 2026, .05, stress), 1);
 near(pensionStressFactor(2026, 2030, .05), 1);
 
@@ -22,11 +22,12 @@ let result = simulate(plan);
 near(result.timeline.yearsToFi, 0);
 // Nine years × (12k spending - 6k × (1-crash)) = 81k at a 50% crash.
 near(result.fi.resilience.crash, .5);
+assert.equal(result.fi.resilience.crashLimitReached, false);
 assert.equal(result.fi.resilience.flatAll, true);
 const survivesBear = (n) => {
   let cash = 81000;
-  for (let year = 0; year < 9; year++) {
-    cash -= 12000 - 6000 * .9 ** Math.min(year, n);
+  for (let m = 0; m < 108; m++) {
+    cash -= 1000 - 500 * .9 ** Math.min(m / 12, n);
     if (cash < -1e-6) return false;
   }
   return true;
@@ -61,6 +62,7 @@ assert.equal(result.fi.resilience.bearYears, futureBearYears);
 // choosing to hold cash after receipt. Ordinary cash remains outside the shock.
 plan.persons[0].assets = { cash: 400000, pillar2: 0 };
 result = simulate(plan);
-near(result.fi.resilience.crash, .95);
+assert.equal(result.fi.resilience.crash, .95);
+assert.equal(result.fi.resilience.crashLimitReached, true);
 assert.equal(result.fi.resilience.bearAll, true);
 console.log('Shared pension stress reconciles fund payments, future/immediate lump sums and cash isolation');

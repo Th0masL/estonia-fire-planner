@@ -8,6 +8,56 @@ household budget while keeping ownership, tax and individual eligibility distinc
 > Municipal fees, personal insurance quotes, cross-border cases and legal
 > arrangements remain unverified. This is not a family-benefit calculator.
 
+## One income, two investors
+
+Add both people under **People** and enter each salary once. The partner who
+doesn't work can leave salary at zero. Include both partners' costs in household
+spending. Transfers between partners stay inside the household, so leave them
+out of income and expenses.
+
+A net salary counts as earnings even if gross salary is blank. Enter gross
+pay as well to estimate pension contributions and service. The net amount
+still overrides the take-home calculation. Neither amount proves insurance
+coverage. Check coverage during unpaid periods separately.
+
+Under **Ownership of future savings**, choose a percentage split or a fixed
+monthly target for either person. Enter the amount that person **invests**,
+even if the transfer is larger. Each person can choose their own account.
+
+For example, with €2,500 left each month and a €500 target for the second
+person, the first invests €2,000. If only €300 is left, the second invests €300
+and the first invests nothing. The target is in today's euros. It stops when
+the household stops saving. Existing assets keep their original owners.
+
+### Comparing two people
+
+**Household overview** shows each person's monthly salary, new investments,
+accessible balances, ownership at FI and gross fund values at draw. Each fund
+can start on a different date. The totals at draw cannot all be spent today.
+
+Open **Projected net worth through FI** to see annual estimates and the stop
+date. To include a planned home, enter the first person's share of home equity.
+The second person receives the rest. The model holds the home price constant
+in today's euros and deducts the mortgage balance. Leave the share blank to
+exclude both. This setting never changes the FIRE date. Other liabilities
+and legal ownership arrangements are outside this estimate.
+
+### Testing a break or extra costs
+
+Open **Salary break, returns and fees** under either person. One unpaid
+period can start immediately or after a chosen number of months. The model
+pauses salary, pension service, Pillar II and III payments into funds and
+associated refunds. Insurance costs and other income continue. No replacement
+benefits are assumed. Check coverage separately. Work resumes on the original
+terms unless the household has already retired.
+
+Optional real returns apply to that person's accessible investments. Enter
+only extra fees missing from those returns. A 5% return and a 1% annual
+management fee give 1.05 × 0.99 − 1 = 3.95%. A €500 fixed investment target
+with a €5 trading fee uses €505 of surplus. If only €300 is available, €295
+is invested. The fee cannot exceed the allocation. A warning identifies the
+first month the target falls short. Percentage mode splits the budget before fees.
+
 ## Allowances and accounts are individual
 
 | Item | What to check for each person |

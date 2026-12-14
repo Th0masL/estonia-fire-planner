@@ -48,12 +48,12 @@ for (const monthsAway of [0, 6]) {
       const result = simulate(plan);
       const before = monthsAway / 12;
       near(result.timeline.yearsToFi, before + buffer);
-      // Whole years pay in at each year end; a final part-year pays in at its
-      // end, so it has not grown yet.
+      // Sum each month-end deposit at its value on the target date.
       const grow = (capital, saving, years) => {
-        const whole = Math.floor(years + 1e-9), part = years - whole;
-        return capital * (1 + rate) ** years + saving * (part +
-          (rate === 0 ? whole : ((1 + rate) ** whole - 1) / rate) * (1 + rate) ** part);
+        let amount = capital * (1 + rate) ** years;
+        for (let m = 1; m <= Math.round(years * 12); m++)
+          amount += saving / 12 * (1 + rate) ** (years - m / 12);
+        return amount;
       };
       const atPurchase = grow(0, result.savings.surplusNow, before);
       const atLoanEnd = grow(atPurchase, result.savings.surplusAfterMove, Math.min(buffer, 10));
@@ -122,4 +122,5 @@ const savingBeforeMortgage = growthWithInflation.savings.surplusAfterMove + 1200
 const expectedInvestments = (savingBeforeMortgage - 12000) * 1.04 +
   savingBeforeMortgage - 12000 / 1.025;
 near(growthWithInflation.schedule[0].openingCash, 1000000 * 1.01 ** 2);
-near(growthWithInflation.schedule[0].openingInvestments, expectedInvestments);
+near(growthWithInflation.schedule[0].openingInvestments, expectedInvestments *
+  Array.from({ length: 12 }, (_, m) => 1.04 ** (m / 12)).reduce((a, b) => a + b) / 12);

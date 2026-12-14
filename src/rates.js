@@ -16,6 +16,12 @@ export function ruleYearStatus(projectionYear) {
       'Rules do not update automatically. Future tax and pension rules may change.' };
 }
 
+// Input range for the user-supplied duration, not a recommended payout period.
+export const FUND_YEAR_RANGE = [1, 60];
+export function validFundYears(years) {
+  return Number.isInteger(years) && years >= FUND_YEAR_RANGE[0] && years <= FUND_YEAR_RANGE[1];
+}
+
 export const RATES = {
   year: 2026,
   lastVerified: '2026-09',
@@ -36,11 +42,8 @@ export const RATES = {
     stateRate: 0.04,                    // FIXED - does not scale with your choice
     rateChangeDeadline: '11-30',        // apply by 30 Nov, effective 1 Jan
     earlyExitTax: 0.22,                 // all-or-nothing, whole balance
-    // Ministry guidance still describes 10 years. Bill 935 SE has second-reading
-    // documents dated 17 Sep 2026; final enacted terms and commencement dates
-    // are not verified here. See pensions.md. The engine does not model early
-    // exit or rejoining and does not implement proposed changes.
-    rejoinWaitYears: 10,
+    // Since November 2026. Individual application dates must be checked.
+    rejoinWaitYears: 5,
     payout: { annuity: 0, fundPensionRecommended: 0, lumpSum: 0.10 },
     // A pension contract pays a FIXED NOMINAL amount, set at signing from the
     // premium, your age and a guaranteed interest rate. There is no CPI or wage
@@ -158,7 +161,7 @@ export const RATES = {
 
   // Both pillars unlock at the "flexible retirement age" = state pension age - 5.
   // State pension age is life-expectancy linked from 2027, published 2 years
-  // ahead, capped at +3 months/year. No official figure exists beyond ~2028.
+  // ahead, capped at +3 months/year. No official figure exists beyond 2029 in this review.
   pensionAge: {
     // Confirmed statutory ages by birth year. Older cohorts are included so an
     // already-retired person's health/tax dates are not back-cast from 2026.
@@ -166,9 +169,9 @@ export const RATES = {
       1953: 63, 1954: 63 + 3 / 12, 1955: 63 + 6 / 12,
       1956: 63 + 9 / 12, 1957: 64, 1958: 64 + 3 / 12,
       1959: 64 + 6 / 12, 1960: 64 + 9 / 12, 1961: 65,
-      1962: 65 + 1 / 12, 1963: 65 + 3 / 12,
+      1962: 65 + 1 / 12, 1963: 65 + 3 / 12, 1964: 65 + 4 / 12,
     },
-    knownByCalendarYear: { 2026: 65, 2027: 65 + 1 / 12, 2028: 65 + 3 / 12 },
+    knownByCalendarYear: { 2026: 65, 2027: 65 + 1 / 12, 2028: 65 + 3 / 12, 2029: 65 + 4 / 12 },
     driftMonthsPerYearEstimate: 1.5,
     maxDriftMonthsPerYear: 3,
     pillarUnlockOffsetYears: -5,

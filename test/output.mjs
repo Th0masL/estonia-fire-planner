@@ -28,7 +28,7 @@ const read = (rel) => readFileSync(join(ROOT, rel), 'utf8');
 {
   const pensions = read('guide/pensions.html');
   for (const phrase of ['Start with the three pillars', '30 September 2026',
-    '1 November 2026', '1 January 2028', 'Promulgation',
+    '1 November 2026', '1 January 2028', 'published law',
     '2024 and 2025 income years', 'does not model early exit or rejoining']) {
     ok(pensions.replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').includes(phrase), `pension explanation retains ${phrase}`);
   }
@@ -731,7 +731,7 @@ for (const tpl of ['src/simulator.template.html', 'src/pension.template.html']) 
 
 {
   const ui = read('src/ui.js');
-  for (const phrase of ['FI timing is an estimate', 'quarterly dates and major events', 'that date is checked again for funding', 'No full opening year of zero real investment return']) {
+  for (const phrase of ['FI timing is an estimate', 'quarterly dates and major events', 'that date is checked again for funding', 'Zero real investment returns from retirement caused a shortfall']) {
     ok(ui.includes(phrase) && read('simulator.html').includes(phrase), `FI scope survives build: ${phrase}`);
   }
   for (const phrase of ['This plan absorbs nothing', 'opening years decide everything', 'gain is far more than proportional', 'past the earliest date']) {

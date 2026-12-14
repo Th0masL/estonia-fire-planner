@@ -43,29 +43,24 @@ while Pensionikeskus explicitly includes joining in 2020. This wording
 discrepancy is flagged here rather than silently treating the English summaries
 as identical. Confirm individual entitlement with the provider.
 
-The calculator's future pension ages are estimates where not officially known.
+[SKA publishes retirement ages](https://sotsiaalkindlustusamet.ee/en/pension-and-benefits/applying-pension/retirement-age)
+through 2029 (65 years and four months). Later ages are estimates.
+Birth year alone cannot establish your exact eligibility date.
 Do not confuse the Pillar II payout threshold with eligibility for a flexible
 state pension: these are separate decisions.
 
 ### Early exit: distinguish current rules from upcoming changes
 
-**Status checked 4 October 2026.** The existing guidance describes an all-or-nothing
-early withdrawal and a {{pillar2.rejoinWaitYears}}-year wait before rejoining.
-[Ministry guidance](https://www.fin.ee/teise-samba-reform).
-
-Parliament reports that it passed **935 SE on 30 September 2026**. Its announcement
-describes a five-year rejoining wait, with changes starting on **1 November 2026**,
-and partial early withdrawals starting on **1 January 2028**. It also describes
-restrictions on another early withdrawal after leaving and rejoining.
-[Parliament's announcement](https://www.riigikogu.ee/pressiteated/riigikogu-vottis-vastu-kolm-seadust-kolm-otsust-ja-kaks-avaldust/).
-
-**Verification limit:** parliamentary passage is not the same as a rule already
-being in force. Promulgation, the final published law and individual transition
-conditions were not independently verified here; the consolidated-law page was
-not readable through the research tool. Confirm the applicable version in
-[Riigi Teataja](https://www.riigiteataja.ee/akt/KoPS) before acting.
-The planner does not model early exit or rejoining; no calculation rule has been
-changed based on this announcement.
+Parliament passed **935 SE on 30 September 2026**. The
+[published law](https://www.riigiteataja.ee/akt/116102026001) took effect in stages.
+From **1 November 2026**, the general wait to rejoin after leaving is
+{{pillar2.rejoinWaitYears}} years from stopping payments. Check application dates
+and repeat withdrawal restrictions with the [Ministry of Finance](https://www.fin.ee/finantspoliitika-valissuhted/kindlustus-ja-pensionipoliitika/teise-sambaga-taasliitumine).
+Stopping contributions while leaving the money invested is a separate case.
+From **1 January 2028**, the Ministry says people who only paused contributions
+can apply to resume without the five-year wait. Partial early withdrawals are
+also scheduled to become possible on that date. Check when payments actually start.
+The planner does not model early exit or rejoining. Checked 13 December 2026.
 
 ## 2%, 4% or 6% — should you raise your rate?
 
@@ -151,7 +146,11 @@ can qualify for exemption. It is not a lifetime guarantee.
 checked 20 September 2026.
 
 Enter the official applicable duration, not a universal 19-year assumption.
-The simulator requires a supplied duration for fund income. Its annualized
+Payments start at the later of FIRE and the selected qualifying date. Enter
+the official fund duration and override it for Pillar III if different.
+The model assumes contributions continue while working and no fund payments
+before FIRE. If you already receive payments, check the remaining term separately.
+The simulator requires a supplied duration for fund income. Its monthly
 projection redeems fixed units, leaves the remaining pot invested, and stops
 payments at the end of the term. Market stress also affects modeled pension
 funds. This is not a precise monthly provider payment quote.
